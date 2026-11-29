@@ -304,6 +304,97 @@ fn json_type_inside_exec_and_lua_uses_the_script_protocol() {
 }
 
 #[test]
+fn json_arrlen_reads_only_the_first_legacy_match_and_keeps_modern_match_positions() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(
+        &cache,
+        &["JSON.SET", "doc", "$", "[12,[1,2],null,[],[3]]"],
+    ));
+    assert_integer(read(&cache, &["jSoN.aRrLeN", "doc"], 1_000), 5);
+    assert_integer(
+        read(&cache, &["JSON.ARRLEN", "doc", ".", "ignored"], 1_000),
+        5,
+    );
+    assert_integer(read(&cache, &["JSON.ARRLEN", "doc", "[1,0]"], 1_000), 2);
+    assert_eq!(
+        read(&cache, &["JSON.ARRLEN", "doc", "[*]"], 1_000).encode(),
+        b"-ERR Path does not exist or not an array\r\n"
+    );
+    let lengths = read(&cache, &["JSON.ARRLEN", "doc", "$[*]"], 1_000);
+    assert_eq!(lengths.encode(), b"*5\r\n$-1\r\n:2\r\n$-1\r\n:0\r\n:1\r\n");
+    assert_eq!(
+        lengths.encode_proto(3),
+        b"*5\r\n_\r\n:2\r\n_\r\n:0\r\n:1\r\n"
+    );
+    assert_eq!(
+        read(&cache, &["JSON.ARRLEN", "doc", "$[3,1,1]"], 1_000).encode(),
+        b"*3\r\n:0\r\n:2\r\n:2\r\n"
+    );
+    assert_eq!(
+        read(&cache, &["JSON.ARRLEN", "doc", "$[99]"], 1_000).encode(),
+        b"*0\r\n"
+    );
+    assert_eq!(
+        read(&cache, &["JSON.ARRLEN", "doc", "[99]"], 1_000).encode(),
+        b"-ERR Path does not exist\r\n"
+    );
+}
+
+#[test]
+fn json_arrlen_preserves_key_and_path_error_precedence() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(&cache, &["SET", "plain", "string"]));
+    assert_ok(run(&cache, &["JSON.SET", "doc", "$", "[]"]));
+    assert_null(read(&cache, &["JSON.ARRLEN", "missing", ".bad["], 1_000));
+    assert_eq!(
+        read(&cache, &["JSON.ARRLEN", "missing", "$["], 1_000).encode(),
+        b"-ERR could not perform this operation on a key that doesn't exist\r\n"
+    );
+    assert_eq!(
+        read(&cache, &["JSON.ARRLEN", "plain", "$["], 1_000).encode(),
+        b"-Existing key has wrong Redis type\r\n"
+    );
+    assert_error(read(&cache, &["JSON.ARRLEN", "doc", "$["], 1_000));
+    assert_eq!(
+        read(&cache, &["JSON.ARRLEN", "doc", "$.a + 1"], 1_000).encode(),
+        b"-ERR computed/projection expressions are only supported by JSON.GET/JSON.MGET/JSON.RESP\r\n"
+    );
+    assert!(matches!(
+        parse(&["JSON.ARRLEN"]),
+        Err(ProtocolError::WrongArgCount("json.arrlen"))
+    ));
+
+    let binary_path = [b"JSON.ARRLEN".as_slice(), b"doc", b"\xff"]
+        .map(|part| Value::BulkString(Some(Bytes::from_static(part))));
+    let operation = RaftCommandFactory::init_lua()
+        .parse_request(&binary_path)
+        .unwrap();
+    assert_integer(apply(&cache, operation, 0, 1_000, None), 0);
+}
+
+#[test]
+fn json_arrlen_reads_the_transaction_state_in_exec_and_lua() {
+    let cache = MyCache::new(1).unwrap();
+    let eval = EvalParams::new(
+        "redis.setresp(3); return redis.call('JSON.ARRLEN', KEYS[1], '$[0]')[1]".into(),
+        1,
+        vec!["doc".into()],
+        Vec::new(),
+    );
+    let exec = Operation::Redis(RedisOperation::RedisExec(ExecParams {
+        operations: vec![
+            QueuedOperation::new(0, command(&["JSON.SET", "doc", "$", "[[1,2],0]"])),
+            QueuedOperation::new(0, command(&["JSON.ARRLEN", "doc", "$[*]"])),
+            QueuedOperation::new(0, Operation::Redis(RedisOperation::RedisEval(eval))),
+        ],
+    }));
+    assert_eq!(
+        apply(&cache, exec, 0, 1_000, None).encode_proto(3),
+        b"*3\r\n+OK\r\n*2\r\n:2\r\n_\r\n:2\r\n"
+    );
+}
+
+#[test]
 fn json_numincrby_updates_each_match_in_order_and_preserves_numeric_types() {
     let cache = MyCache::new(1).unwrap();
     let document = r#"[1,"s",null,1.5,true]"#;

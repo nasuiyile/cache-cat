@@ -1,6 +1,7 @@
 //! Redis JSON commands backed by the compact ijson representation.
 
 pub mod arrappend;
+pub mod arrlen;
 pub mod del;
 pub mod get;
 pub mod numincrby;
