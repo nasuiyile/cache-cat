@@ -395,6 +395,104 @@ fn json_arrlen_reads_the_transaction_state_in_exec_and_lua() {
 }
 
 #[test]
+fn json_objlen_uses_the_first_legacy_match_and_keeps_modern_match_positions() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(
+        &cache,
+        &[
+            "JSON.SET",
+            "doc",
+            "$",
+            r#"{"n":12,"a":{"field":3},"null":null,"b":{}}"#,
+        ],
+    ));
+    assert_integer(read(&cache, &["jSoN.oBjLeN", "doc"], 1_000), 4);
+    assert_integer(
+        read(&cache, &["JSON.OBJLEN", "doc", ".a", "ignored"], 1_000),
+        1,
+    );
+    assert_eq!(
+        read(&cache, &["JSON.OBJLEN", "doc", ".*"], 1_000).encode(),
+        b"-WRONGTYPE wrong type of path value - expected object\r\n"
+    );
+    let lengths = read(
+        &cache,
+        &["JSON.OBJLEN", "doc", "$['n','a','null','b','a']"],
+        1_000,
+    );
+    assert_eq!(lengths.encode(), b"*5\r\n$-1\r\n:1\r\n$-1\r\n:0\r\n:1\r\n");
+    assert_eq!(
+        lengths.encode_proto(3),
+        b"*5\r\n_\r\n:1\r\n_\r\n:0\r\n:1\r\n"
+    );
+}
+
+#[test]
+fn json_objlen_distinguishes_legacy_and_modern_key_and_path_errors() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(&cache, &["SET", "plain", "string"]));
+    assert_ok(run(&cache, &["JSON.SET", "doc", "$", "{}"]));
+    for (key, path) in [("doc", ".missing"), ("doc", ".bad["), ("missing", "a + 1")] {
+        assert_null(read(&cache, &["JSON.OBJLEN", key, path], 1_000));
+    }
+    assert_eq!(
+        read(&cache, &["JSON.OBJLEN", "doc", "$.missing"], 1_000).encode(),
+        b"*0\r\n"
+    );
+    assert_eq!(
+        read(&cache, &["JSON.OBJLEN", "missing", "$["], 1_000).encode(),
+        b"-ERR Path does not exist or not an object\r\n"
+    );
+    assert_eq!(
+        read(&cache, &["JSON.OBJLEN", "plain", "$["], 1_000).encode(),
+        b"-Existing key has wrong Redis type\r\n"
+    );
+    assert_error(read(&cache, &["JSON.OBJLEN", "doc", "$["], 1_000));
+    for path in ["a + 1", "$.a + 1"] {
+        assert_eq!(
+            read(&cache, &["JSON.OBJLEN", "doc", path], 1_000).encode(),
+            b"-ERR computed/projection expressions are only supported by JSON.GET/JSON.MGET/JSON.RESP\r\n"
+        );
+    }
+    assert!(matches!(
+        parse(&["JSON.OBJLEN"]),
+        Err(ProtocolError::WrongArgCount("json.objlen"))
+    ));
+
+    let binary_path = [b"JSON.OBJLEN".as_slice(), b"doc", b"\xff"]
+        .map(|part| Value::BulkString(Some(Bytes::from_static(part))));
+    let operation = RaftCommandFactory::init_lua()
+        .parse_request(&binary_path)
+        .unwrap();
+    assert_integer(apply(&cache, operation, 0, 1_000, None), 0);
+}
+
+#[test]
+fn json_objlen_reads_the_transaction_state_in_exec_and_lua() {
+    let cache = MyCache::new(1).unwrap();
+    let eval = EvalParams::new(
+        "redis.setresp(3); return redis.call('JSON.OBJLEN', KEYS[1], '$[1]')[1]".into(),
+        1,
+        vec!["doc".into()],
+        Vec::new(),
+    );
+    let exec = Operation::Redis(RedisOperation::RedisExec(ExecParams {
+        operations: vec![
+            QueuedOperation::new(
+                0,
+                command(&["JSON.SET", "doc", "$", r#"[0,{"a":1,"b":2}]"#]),
+            ),
+            QueuedOperation::new(0, command(&["JSON.OBJLEN", "doc", "$[*]"])),
+            QueuedOperation::new(0, Operation::Redis(RedisOperation::RedisEval(eval))),
+        ],
+    }));
+    assert_eq!(
+        apply(&cache, exec, 0, 1_000, None).encode_proto(3),
+        b"*3\r\n+OK\r\n*2\r\n_\r\n:2\r\n:2\r\n"
+    );
+}
+
+#[test]
 fn json_numincrby_updates_each_match_in_order_and_preserves_numeric_types() {
     let cache = MyCache::new(1).unwrap();
     let document = r#"[1,"s",null,1.5,true]"#;

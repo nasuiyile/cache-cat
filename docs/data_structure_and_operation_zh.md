@@ -108,6 +108,8 @@ JSON 使用 `Arc<Mutex<JsonDocument>>`，内部直接存放 Redis 官方 `ijson`
 
 `JSON.ARRLEN key [path]` 使用 `ReadCommand`。省略路径时读取根节点。传统路径检查首个匹配，返回数组长度或路径错误，键不存在时返回 nil。JSONPath 按匹配顺序返回长度数组，非数组项用 null 占位，没有匹配时返回空数组，键不存在时报错。长度直接读取数组头。固定的直接路径相对文档大小为常数时间，多匹配的额外成本来自 JSONPath 遍历和逐项生成回复。
 
+`JSON.OBJLEN key [path]` 使用 `ReadCommand`，默认读取根节点。传统路径读取首个匹配的字段数，首项为非对象时报类型错误，键不存在、没有匹配或路径语法无效时返回 nil。JSONPath 按匹配顺序返回字段数，非对象项用 null 占位，无匹配时返回空数组，键不存在时报错。字段数直接读取对象头。固定的直接路径相对文档大小为常数时间，多匹配的额外成本来自 JSONPath 遍历和逐项生成回复。
+
 `JSON.SET key path json [NX|XX]` 使用 `ComputeCommand`，日志保存输入字节和选项，状态机直接解析为紧凑树。只允许在根路径创建新 key；局部更新可创建已有对象的最后一级字段，不自动补齐中间容器。已有 key 的 TTL 在根替换和局部更新后均保留。支持 `FORMAT JSON|STRING|BSON` 和显式的 `FPHA` 数值数组选项，默认不启用有损浮点精度。命令均可用于 EXEC 和 Lua。`TYPE`/`SCAN TYPE` 使用 Redis 的 `ReJSON-RL` 类型名称。
 
 `JSON.NUMINCRBY key path number` 使用 `ComputeCommand` 并保留键的 TTL。先确定全部匹配位置，再按顺序递增，重复命中的位置会累加多次。RESP2 对传统路径返回最后一个数值结果，对现代路径返回 JSON 数组。RESP3 对两种路径都返回原生数值数组。数组回复中，非数值匹配项用 null 占位。若后续结果溢出，先前已成功的递增会保留。快照增量记录这次部分写入及其预期版本，使恢复后的各项只累加一次。

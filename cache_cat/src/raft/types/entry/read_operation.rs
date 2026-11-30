@@ -26,6 +26,7 @@ use crate::protocol::hash::hvals::HValsParams;
 use crate::protocol::key::dbsize::DbsizeParams;
 use crate::protocol::json::arrlen::JsonArrLenParams;
 use crate::protocol::json::get::JsonGetParams;
+use crate::protocol::json::objlen::JsonObjLenParams;
 use crate::protocol::json::type_::JsonTypeParams;
 use crate::protocol::key::exists::ExistsParams;
 use crate::protocol::key::keys::KeysParams;
@@ -124,4 +125,5 @@ pub enum ReadOperation {
     GeoRadiusByMember(GeoRadiusByMemberParams),
     JsonType(JsonTypeParams),
     JsonArrLen(JsonArrLenParams),
+    JsonObjLen(JsonObjLenParams),
 }

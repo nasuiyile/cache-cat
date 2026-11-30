@@ -5,6 +5,7 @@ pub mod arrlen;
 pub mod del;
 pub mod get;
 pub mod numincrby;
+pub mod objlen;
 pub mod set;
 pub mod strappend;
 pub mod type_;
