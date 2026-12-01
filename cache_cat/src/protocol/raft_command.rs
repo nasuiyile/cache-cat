@@ -91,8 +91,9 @@ use crate::protocol::string::get::GetCommand;
 use crate::protocol::string::getrange::GetRangeCommand;
 use crate::protocol::json::{
     arrappend::JsonArrAppendCommand, arrlen::JsonArrLenCommand, del::JsonDelCommand,
-    get::JsonGetCommand, numincrby::JsonNumIncrByCommand, objlen::JsonObjLenCommand,
-    set::JsonSetCommand, strappend::JsonStrAppendCommand, type_::JsonTypeCommand,
+    get::JsonGetCommand, numincrby::JsonNumIncrByCommand, objkeys::JsonObjKeysCommand,
+    objlen::JsonObjLenCommand, set::JsonSetCommand, strappend::JsonStrAppendCommand,
+    type_::JsonTypeCommand,
 };
 use crate::protocol::string::getset::GetSetCommand;
 use crate::protocol::string::incr::IncrCommand;
@@ -185,6 +186,7 @@ impl RaftCommandFactory {
         factory.register("JSON.ARRAPPEND", JsonArrAppendCommand);
         factory.register("JSON.ARRLEN", JsonArrLenCommand);
         factory.register("JSON.OBJLEN", JsonObjLenCommand);
+        factory.register("JSON.OBJKEYS", JsonObjKeysCommand);
         factory.register("JSON.DEL", JsonDelCommand);
         factory.register("SET", SetCommand);
         factory.register("DEL", DelCommand);

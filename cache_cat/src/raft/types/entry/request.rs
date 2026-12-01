@@ -115,6 +115,7 @@ impl fmt::Display for Request {
                 ReadOperation::JsonType(req) => write!(f, "JsonType: {}", req),
                 ReadOperation::JsonArrLen(req) => write!(f, "JsonArrLen: {}", req),
                 ReadOperation::JsonObjLen(req) => write!(f, "JsonObjLen: {}", req),
+                ReadOperation::JsonObjKeys(req) => write!(f, "JsonObjKeys: {}", req),
                 ReadOperation::MGet(req) => write!(f, "MGet: {}", req),
                 ReadOperation::XRead(req) => write!(f, "XRead: {}", req),
                 ReadOperation::ZRange(req) => write!(f, "ZRange: {}", req),

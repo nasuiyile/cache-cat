@@ -493,6 +493,67 @@ fn json_objlen_reads_the_transaction_state_in_exec_and_lua() {
 }
 
 #[test]
+fn json_objkeys_preserves_first_match_and_returns_field_bytes() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(
+        &cache,
+        &[
+            "JSON.SET",
+            "doc",
+            "$",
+            r#"{"n":1,"o":{"z":0,"a\u0000":1,"猫":2},"empty":{}}"#,
+        ],
+    ));
+    assert_eq!(
+        read(&cache, &["JSON.OBJKEYS", "doc", ".*"], 1_000).encode(),
+        b"-ERR Path does not exist or not an object\r\n"
+    );
+    let keys = read(&cache, &["JSON.OBJKEYS", "doc", ".o", "ignored"], 1_000);
+    assert_eq!(
+        keys.encode(),
+        "*3\r\n$1\r\nz\r\n$2\r\na\0\r\n$3\r\n猫\r\n".as_bytes()
+    );
+    let matches = read(
+        &cache,
+        &["JSON.OBJKEYS", "doc", "$['n','empty','empty']"],
+        1_000,
+    );
+    assert_eq!(matches.encode(), b"*3\r\n$-1\r\n*0\r\n*0\r\n");
+    assert_eq!(matches.encode_proto(3), b"*3\r\n_\r\n*0\r\n*0\r\n");
+
+    assert_ok(run(&cache, &["SET", "plain", "text"]));
+    for key in ["missing", "plain"] {
+        assert_eq!(
+            read(&cache, &["JSON.OBJKEYS", key, "x + 1"], 1_000).encode(),
+            b"-ERR computed/projection expressions are only supported by JSON.GET/JSON.MGET/JSON.RESP\r\n"
+        );
+    }
+    assert_null(read(&cache, &["JSON.OBJKEYS", "doc", ".bad["], 1_000));
+    assert_eq!(
+        read(&cache, &["JSON.OBJKEYS", "missing", "$["], 1_000).encode(),
+        b"-ERR could not perform this operation on a key that doesn't exist\r\n"
+    );
+}
+
+#[tokio::test]
+async fn json_objkeys_preserves_field_order_after_snapshot_restore() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(
+        &cache,
+        &["JSON.SET", "doc", "$", r#"{"z":0,"a":1,"m":2,"b":3}"#],
+    ));
+    assert_integer(run(&cache, &["JSON.DEL", "doc", "$.a"]), 1);
+    let restored = restore(&dump(&cache).await, &[], 1_000).await;
+    let expected = b"*3\r\n$1\r\nz\r\n$1\r\nb\r\n$1\r\nm\r\n";
+    for cache in [&cache, &restored] {
+        assert_eq!(
+            read(cache, &["JSON.OBJKEYS", "doc"], 1_000).encode(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn json_numincrby_updates_each_match_in_order_and_preserves_numeric_types() {
     let cache = MyCache::new(1).unwrap();
     let document = r#"[1,"s",null,1.5,true]"#;
