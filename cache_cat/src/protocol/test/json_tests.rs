@@ -191,6 +191,96 @@ fn json_get_preserves_legacy_enhanced_and_multipath_reply_shapes() {
 }
 
 #[test]
+fn json_mget_preserves_key_order_duplicates_and_null_slots() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(&cache, &["JSON.SET", "a", "$", r#"{"x":null}"#]));
+    assert_ok(run(&cache, &["JSON.SET", "b", "$", r#"{"x":2}"#]));
+    assert_ok(run(&cache, &["JSON.SET", "no-match", "$", "{}"]));
+    assert_ok(run(&cache, &["SET", "plain", "string"]));
+    let read_path = |path| {
+        read(
+            &cache,
+            &[
+                "jSoN.mGeT",
+                "b",
+                "missing",
+                "a",
+                "plain",
+                "no-match",
+                "b",
+                path,
+            ],
+            1_000,
+        )
+    };
+    let modern = read_path("$.x");
+    assert_eq!(
+        modern.encode(),
+        b"*6\r\n$3\r\n[2]\r\n$-1\r\n$6\r\n[null]\r\n$-1\r\n$2\r\n[]\r\n$3\r\n[2]\r\n"
+    );
+    assert_eq!(
+        modern.encode_proto(3),
+        b"*6\r\n$3\r\n[2]\r\n_\r\n$6\r\n[null]\r\n_\r\n$2\r\n[]\r\n$3\r\n[2]\r\n"
+    );
+    assert_eq!(
+        read_path(".x").encode(),
+        b"*6\r\n$1\r\n2\r\n$-1\r\n$4\r\nnull\r\n$-1\r\n$-1\r\n$1\r\n2\r\n"
+    );
+    assert_eq!(
+        read_path("$[").encode(),
+        b"*6\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n"
+    );
+}
+
+#[test]
+fn json_mget_supports_projections_and_reads_the_transaction_state() {
+    let cache = MyCache::new(1).unwrap();
+    assert_ok(run(&cache, &["JSON.SET", "doc", "$", r#"{"n":2}"#]));
+    assert_eq!(
+        read(&cache, &["JSON.MGET", "doc", "missing", "n + 1"], 1_000).encode(),
+        b"*2\r\n$3\r\n[3]\r\n$-1\r\n"
+    );
+    assert!(matches!(
+        parse(&["JSON.MGET", "doc"]),
+        Err(ProtocolError::WrongArgCount("json.mget"))
+    ));
+
+    let factory = RaftCommandFactory::init_lua();
+    let parse_binary = |args: &[&'static [u8]]| {
+        let args = args
+            .iter()
+            .map(|&arg| Value::BulkString(Some(Bytes::from_static(arg))))
+            .collect::<Vec<_>>();
+        factory.parse_request(&args).unwrap()
+    };
+    let binary_key = b"doc\x00\xff";
+    let eval = EvalParams::new(
+        "redis.setresp(3); return redis.call('JSON.MGET', KEYS[1], '$.n + 1')[1]".into(),
+        1,
+        vec![Bytes::from_static(binary_key)],
+        Vec::new(),
+    );
+    let exec = Operation::Redis(RedisOperation::RedisExec(ExecParams {
+        operations: vec![
+            QueuedOperation::new(0, parse_binary(&[b"JSON.MGET", binary_key, b"\xff"])),
+            QueuedOperation::new(
+                0,
+                parse_binary(&[b"JSON.SET", binary_key, b"$", br#"{"n":7}"#]),
+            ),
+            QueuedOperation::new(
+                0,
+                parse_binary(&[b"JSON.MGET", binary_key, binary_key, b".n"]),
+            ),
+            QueuedOperation::new(0, Operation::Redis(RedisOperation::RedisEval(eval))),
+        ],
+    }));
+    assert_eq!(
+        apply(&cache, exec, 0, 1_000, None).encode_proto(3),
+        b"*4\r\n-Couldn't parse as UTF-8 string\r\n+OK\r\n*2\r\n$1\r\n7\r\n$1\r\n7\r\n$3\r\n[8]\r\n"
+    );
+}
+
+#[test]
 fn json_type_returns_bulk_type_names_for_all_values_and_packed_numbers() {
     let cache = MyCache::new(1).unwrap();
     let document = r#"{"all":[null,true,1,1.0,"x",[],{}],"ints":[0,18446744073709551615],"floats":[1.0,2.5],"$":true}"#;

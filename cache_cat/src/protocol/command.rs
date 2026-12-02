@@ -114,9 +114,9 @@ use crate::protocol::string::get::GetCommand;
 use crate::protocol::string::getrange::GetRangeCommand;
 use crate::protocol::json::{
     arrappend::JsonArrAppendCommand, arrlen::JsonArrLenCommand, del::JsonDelCommand,
-    get::JsonGetCommand, numincrby::JsonNumIncrByCommand, objkeys::JsonObjKeysCommand,
-    objlen::JsonObjLenCommand, set::JsonSetCommand, strappend::JsonStrAppendCommand,
-    type_::JsonTypeCommand,
+    get::JsonGetCommand, mget::JsonMGetCommand, numincrby::JsonNumIncrByCommand,
+    objkeys::JsonObjKeysCommand, objlen::JsonObjLenCommand, set::JsonSetCommand,
+    strappend::JsonStrAppendCommand, type_::JsonTypeCommand,
 };
 use crate::protocol::string::getset::GetSetCommand;
 use crate::protocol::string::incr::IncrCommand;
@@ -356,6 +356,7 @@ impl CommandFactory {
         factory.register("GET", GetCommand);
         factory.register("GETRANGE", GetRangeCommand);
         factory.register("JSON.GET", JsonGetCommand);
+        factory.register("JSON.MGET", JsonMGetCommand);
         factory.register("JSON.TYPE", JsonTypeCommand);
         factory.register("JSON.SET", JsonSetCommand);
         factory.register("JSON.NUMINCRBY", JsonNumIncrByCommand);

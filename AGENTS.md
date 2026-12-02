@@ -13,6 +13,8 @@ operations into the execution path of all commands merely to support a small num
 
 Before modifying any code, read all design documents under the `docs` directory.
 
+Update design documents when a change affects a shared algorithm, storage layout, performance trade-off, or Raft or snapshot invariant. Keep individual command syntax and reply details in the implementation and tests.
+
 All Redis command implementations must be placed under the `protocol` directory.
 
 Command implementations must use the appropriate trait based on their access pattern:

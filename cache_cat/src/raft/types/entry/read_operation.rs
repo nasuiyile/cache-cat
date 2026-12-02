@@ -26,6 +26,7 @@ use crate::protocol::hash::hvals::HValsParams;
 use crate::protocol::key::dbsize::DbsizeParams;
 use crate::protocol::json::arrlen::JsonArrLenParams;
 use crate::protocol::json::get::JsonGetParams;
+use crate::protocol::json::mget::JsonMGetParams;
 use crate::protocol::json::objkeys::JsonObjKeysParams;
 use crate::protocol::json::objlen::JsonObjLenParams;
 use crate::protocol::json::type_::JsonTypeParams;
@@ -128,4 +129,5 @@ pub enum ReadOperation {
     JsonArrLen(JsonArrLenParams),
     JsonObjLen(JsonObjLenParams),
     JsonObjKeys(JsonObjKeysParams),
+    JsonMGet(JsonMGetParams),
 }

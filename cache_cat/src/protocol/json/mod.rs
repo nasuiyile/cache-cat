@@ -4,6 +4,7 @@ pub mod arrappend;
 pub mod arrlen;
 pub mod del;
 pub mod get;
+pub mod mget;
 pub mod numincrby;
 pub mod objkeys;
 pub mod objlen;
