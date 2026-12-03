@@ -90,6 +90,21 @@ Single-key JSON mutations use `ComputeCommand`. Operations that depend on the or
 
 Snapshots use explicit tags and stream the tree and typed numeric arrays through serde/bincode, without relying on `IValue`'s `deserialize_any`. Restoration validates depth, tags and numbers, preserving object order and numeric-array precision. During snapshot `Start`, the existing `snapshot_clone` isolation deep-copies objects and arrays while sharing long strings. This is not chunked COW and does not guarantee low peak memory under frequent large-document updates. MEMORY USAGE estimates reachable allocations; cross-key string sharing and the global pool mean this differs from process RSS.
 
+### Cuckoo Filter
+
+A cuckoo filter is an `Arc<RwLock<CuckooFilter>>` with the layout of RedisBloom's `cuckoo.c`. It is a chain of sub-filters. Each sub-filter is one contiguous slot array; a slot holds a one-byte fingerprint, 0 marks an empty slot, and slots are grouped into buckets. MurmurHash64A with seed 0 gives an item its fingerprint and two candidate buckets. An insert looks for an empty slot from the newest sub-filter backwards. When there is none, it evicts stored fingerprints in the newest sub-filter only, and when that fails it appends a sub-filter with `expansion^i` times the bucket count of the first one.
+
+The order of the sub-filters, their bucket counts, every slot byte, and the item and deletion counters are replicated state. Unlike Hash and Set, there is no node-local layout to rebuild on restoration, so a snapshot stores all of it as is. Replicas and snapshot CAS replay must reach byte-identical filters from the same command sequence. To that end:
+
+- The victim slot of an eviction advances round-robin; no random numbers are involved. A failed eviction undoes its swaps in reverse order and leaves the filter as it was. The undo relies on sub-filters having a power-of-two bucket count.
+- The default capacity, bucket size, eviction limit, expansion factor, and maximum number of expansions, which RedisBloom reads from runtime configuration, are compile-time constants. Otherwise nodes with different settings would build different filters from the same log entry.
+- RedisBloom reports an error when the allocation for an expansion fails, which depends on the memory of the node. Here the limit is fixed: the slot array of one sub-filter holds at most 2^32 bytes (the range in which RedisBloom's 32-bit slot offset is correct), and a larger one is refused with the out-of-memory error. If an allocation within the limit still fails, the process terminates as it does for any other write; no reply is produced.
+- The bucket count of a new sub-filter is an integer power, not a floating-point `pow`.
+
+A write command may report "unchanged" only when it changed no byte. During the snapshot `Start` phase a write works on a clone, and an unchanged result discards that clone, while a replica outside that phase modifies the value in place. Reporting "unchanged" after changing bytes would make the two diverge.
+
+Lookups take only the read lock and run concurrently. Snapshot serialization also takes the read lock, so it does not block lookups, and a write in the `Start` phase clones the filter before changing it instead of waiting for serialization. A slot array is written to the snapshot as one byte string. Restoration checks that the length of every sub-filter equals its bucket count times the bucket size and refuses a snapshot where it does not, rather than indexing out of bounds while a later log entry is applied. Every write in the `Start` phase still clones the whole filter first, at a cost proportional to its size. Filters are usually larger than other containers, so write latency rises noticeably during that phase. `MEMORY USAGE` counts the actual capacity of the sub-filter table and of every slot array.
+
 ### Others
 
 It is known that Redis also supports bitmap, hyperloglog, Streams, Bitfield, etc. There are currently no plans to support them.

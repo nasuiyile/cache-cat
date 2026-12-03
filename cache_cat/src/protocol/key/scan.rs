@@ -185,6 +185,7 @@ mod tests {
     use crate::raft::types::core::mocha::bloom_filter::BloomObject;
     use crate::raft::types::core::mocha::core::MyCache;
     use crate::raft::types::core::mocha::request_handler::read_request;
+    use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
     use crate::raft::types::core::structure::scan_map::ScanMap;
     use crate::raft::types::core::structure::scan_set::ScanSet;
     use crate::raft::types::core::structure::sorted_set::SortedSet;
@@ -439,6 +440,12 @@ mod tests {
                 "stream",
                 ValueObject::Stream(Arc::new(RwLock::new(RedisStream::default()))),
             ),
+            (
+                "cuckoo",
+                ValueObject::Cuckoo(Arc::new(RwLock::new(
+                    CuckooFilter::redis_default().unwrap(),
+                ))),
+            ),
         ];
         for (key, value) in values {
             cache.databases[0]
@@ -453,6 +460,7 @@ mod tests {
             ("zset", vec!["zset"]),
             ("MBbloom--", vec!["bloom"]),
             ("stream", vec!["stream"]),
+            ("MBbloomCF", vec!["cuckoo"]),
             ("none", vec![]),
             ("", vec![]),
             ("unknown", vec![]),

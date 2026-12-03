@@ -1,8 +1,9 @@
 use crate::raft::types::core::mocha::bloom_filter::BloomObject;
 use crate::raft::types::core::size_estimate::{
-    estimate_bloom_usage, estimate_hash_usage, estimate_list_usage, estimate_set_usage,
-    estimate_zset_usage, estimated_bytes_heap_usage,
+    estimate_bloom_usage, estimate_cuckoo_usage, estimate_hash_usage, estimate_list_usage,
+    estimate_set_usage, estimate_zset_usage, estimated_bytes_heap_usage,
 };
+use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
 use crate::raft::types::core::structure::scan_set::ScanSet;
 use crate::raft::types::core::structure::json::JsonDocument;
 use crate::raft::types::core::structure::sorted_set::SortedSet;
@@ -47,6 +48,8 @@ pub enum ValueObject {
     Stream(Arc<RwLock<RedisStream>>),
     #[serde(with = "mutex_json_serde")]
     Json(Arc<Mutex<JsonDocument>>),
+    #[serde(with = "rwlock_cuckoo_serde")]
+    Cuckoo(Arc<RwLock<CuckooFilter>>),
 }
 
 impl ValueObject {
@@ -63,6 +66,7 @@ impl ValueObject {
             Self::Bloom(value) => Self::Bloom(Arc::new(Mutex::new(value.lock().clone()))),
             Self::Stream(value) => Self::Stream(Arc::new(RwLock::new(value.read().clone()))),
             Self::Json(value) => Self::Json(Arc::new(Mutex::new(value.lock().clone()))),
+            Self::Cuckoo(value) => Self::Cuckoo(Arc::new(RwLock::new(value.read().clone()))),
         }
     }
 
@@ -86,6 +90,7 @@ impl ValueObject {
                 crate::raft::types::core::size_estimate::estimate_arc_allocation::<Mutex<JsonDocument>>()
                     .saturating_add(value.lock().estimated_heap_usage())
             }
+            ValueObject::Cuckoo(value) => estimate_cuckoo_usage(value),
         }
     }
 }
@@ -168,3 +173,5 @@ impl_mutex_serde!(mutex_bloom_serde, BloomObject);
 impl_rwlock_serde!(mutex_stream_serde, RedisStream);
 
 impl_mutex_serde!(mutex_json_serde, JsonDocument);
+
+impl_rwlock_serde!(rwlock_cuckoo_serde, CuckooFilter);

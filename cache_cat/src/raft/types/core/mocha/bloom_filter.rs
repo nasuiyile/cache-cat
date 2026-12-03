@@ -787,7 +787,7 @@ fn bloom_hash(data: &[u8]) -> BloomHash {
 ///
 /// 显式使用 little-endian，而不是直接把 &[u8] cast 成 *const u64，
 /// 这样不同 little-endian CPU/对齐方式下结果都是确定的。
-fn murmur_hash64a(data: &[u8], seed: u64) -> u64 {
+pub(crate) fn murmur_hash64a(data: &[u8], seed: u64) -> u64 {
     const M: u64 = 0xc6a4a7935bd1e995;
     const R: u32 = 47;
 

@@ -4,6 +4,7 @@ use crate::protocol::bf::bf_loadchunk::BfLoadChunkReq;
 use crate::protocol::bf::bf_madd::BfMAddReq;
 use crate::protocol::bf::bf_reserve::BfReserveReq;
 use crate::protocol::bitmap::bitfield::BitFieldReq;
+use crate::protocol::cf::cf_add::CfAddReq;
 use crate::protocol::bitmap::setbit::SetBitReq;
 use crate::protocol::geo::geoadd::GeoAddReq;
 use crate::protocol::hash::hdel::HDelReq;
@@ -120,6 +121,8 @@ pub enum BaseOperation {
     JsonNumIncrBy(JsonNumIncrByReq),
     JsonStrAppend(JsonStrAppendReq),
     JsonArrAppend(JsonArrAppendReq),
+    // cf
+    CfAdd(CfAddReq),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

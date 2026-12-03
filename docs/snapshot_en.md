@@ -127,6 +127,8 @@ Hash values likewise serialize field/value pairs in dense order and insert them 
 
 Sparse shrinking at deletion-batch boundaries uses local capacities and can therefore trigger on one node but not another, including during snapshot CAS replay. It changes only allocation sizes and bucket links, preserving the dense sequence and hash seed. No shrink decision or capacity enters a replicated request or snapshot, and replay must continue to produce the same sequence and subsequent sampled replies.
 
+The full data of a cuckoo filter is its complete physical layout: the order of the sub-filters, their bucket counts, and every slot byte. CAS replay runs the recorded commands on that layout. Eviction and expansion are deterministic, so the result is byte-identical to live application. Snapshot tests must compare whole filters, not only lookup results.
+
 `FLUSHDB` and `FLUSHALL` need a revision cutoff. During recovery they remove only values with revisions less than the flush revision. Values written after that flush may already be present in the full snapshot and must survive its replay. This traversal occurs only during snapshot recovery; ordinary flushes still clear the database directly.
 
 ## Local Revisions and Raft

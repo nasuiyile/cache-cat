@@ -229,6 +229,7 @@ impl fmt::Display for Request {
                 BaseOperation::BfLoadChunk(req) => write!(f, "BfLoadChunk: {}", req),
                 BaseOperation::XGroup(req) => write!(f, "XGroup: {}", req),
                 BaseOperation::GeoAdd(req) => write!(f, "GeoAdd: {}", req),
+                BaseOperation::CfAdd(req) => write!(f, "CfAdd: {}", req),
             },
             Operation::Redis(op) => match op {
                 RedisOperation::RedisSet(req) => write!(f, "RedisSet: {}", req),

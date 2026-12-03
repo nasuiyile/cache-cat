@@ -4,12 +4,13 @@
 //! 平均值外推；本项目没有 listpack/intset/quicklist 编码，不套用其阈值。
 
 use crate::raft::types::core::mocha::bloom_filter::BloomObject;
+use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
 use crate::raft::types::core::structure::sorted_set::SortedSet;
 use crate::raft::types::core::structure::scan_map::ScanMap as HashMap;
 use crate::raft::types::core::structure::scan_set::ScanSet;
 use crate::raft::types::core::value_object::HashValue;
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -110,6 +111,11 @@ pub fn estimate_zset_usage(value: &Arc<Mutex<SortedSet>>, samples: usize) -> usi
 pub fn estimate_bloom_usage(value: &Arc<Mutex<BloomObject>>) -> usize {
     let bloom = value.lock();
     estimate_arc_allocation::<Mutex<BloomObject>>().saturating_add(bloom.estimated_heap_usage())
+}
+
+pub fn estimate_cuckoo_usage(value: &Arc<RwLock<CuckooFilter>>) -> usize {
+    estimate_arc_allocation::<RwLock<CuckooFilter>>()
+        .saturating_add(value.read().estimated_heap_usage())
 }
 
 #[cfg(test)]

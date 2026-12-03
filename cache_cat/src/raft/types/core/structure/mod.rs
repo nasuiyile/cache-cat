@@ -1,3 +1,4 @@
+pub mod cuckoo_filter;
 pub mod hll;
 pub mod json;
 mod indexed_skiplist;

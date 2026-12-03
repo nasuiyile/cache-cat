@@ -224,6 +224,7 @@ fn base_request_inner(
         BaseOperation::BfLoadChunk(param) => my_cache.bf_load(param, update),
         BaseOperation::XGroup(param) => my_cache.x_group(param, update),
         BaseOperation::GeoAdd(param) => my_cache.execute_compute(param, update),
+        BaseOperation::CfAdd(param) => my_cache.execute_compute(param, update),
     }
 }
 
