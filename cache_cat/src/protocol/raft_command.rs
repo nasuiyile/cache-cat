@@ -16,6 +16,7 @@ use crate::protocol::bitmap::bitpos::BitPosCommand;
 use crate::protocol::bitmap::getbit::GetBitCommand;
 use crate::protocol::bitmap::setbit::SetBitCommand;
 use crate::protocol::cf::cf_add::CfAddCommand;
+use crate::protocol::cf::cf_exists::CfExistsCommand;
 use crate::protocol::connection::echo::EchoCommand;
 use crate::protocol::connection::ping::PingCommand;
 use crate::protocol::geo::geoadd::GeoAddCommand;
@@ -302,6 +303,7 @@ impl RaftCommandFactory {
         factory.register("BF.SCANDUMP", BfScanDumpCommand);
         factory.register("BF.LOADCHUNK", BfLoadChunkCommand);
         factory.register("CF.ADD", CfAddCommand);
+        factory.register("CF.EXISTS", CfExistsCommand);
         factory
     }
 

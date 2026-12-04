@@ -166,6 +166,7 @@ impl fmt::Display for Request {
                 ReadOperation::BfInfo(req) => write!(f, "BfInfo: {}", req),
                 ReadOperation::BfCard(req) => write!(f, "BfCard: {}", req),
                 ReadOperation::BfScanDump(req) => write!(f, "BfScanDump: {}", req),
+                ReadOperation::CfExists(req) => write!(f, "CfExists: {}", req),
                 ReadOperation::Ping(req) => write!(f, "Ping: {}", req),
                 ReadOperation::Echo(req) => write!(f, "Echo: {}", req),
                 ReadOperation::GeoHash(req) => write!(f, "GeoHash: {}", req),

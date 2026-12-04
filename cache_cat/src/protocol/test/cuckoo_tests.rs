@@ -17,6 +17,7 @@ use bytes::Bytes;
 use parking_lot::RwLock;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const MAX_EXPANSIONS: &str = "-Maximum expansions reached\r\n";
@@ -68,6 +69,14 @@ fn run(cache: &MyCache, args: &[&str]) -> Value {
 
 fn text(reply: Value) -> String {
     String::from_utf8(reply.encode()).unwrap()
+}
+
+/// The reply of a read command on the lease-read path at read clock `clock`.
+fn read_at(cache: &MyCache, args: &[&str], clock: u64) -> String {
+    let Operation::Read(read) = command(args) else {
+        panic!("{args:?} is not a read");
+    };
+    text(read_request(cache, read, 0, clock))
 }
 
 fn exec(commands: &[&[&str]]) -> Operation {
@@ -420,4 +429,231 @@ async fn cf_add_snapshot_cas_replays_every_scan_cut() {
         let actual = keys.map(|key| filter(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
+}
+
+/// The usual way to store an item once: look it up, add it when it is absent.
+/// The lookup decides whether the script writes, so it must give the same
+/// answer on every replica.
+const ADD_ONCE: &str = "if redis.call('CF.EXISTS', KEYS[1], ARGV[1]) == 1 then return 0 end \
+                        return redis.call('CF.ADD', KEYS[1], ARGV[1])";
+
+#[test]
+fn cf_exists_reports_stored_items_and_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    // A missing key answers like an empty filter and is not created.
+    let missing = run(&cache, &["CF.EXISTS", "cf", "a"]);
+    assert_eq!(missing.encode_proto(2), b":0\r\n");
+    assert_eq!(missing.encode_proto(3), b"#f\r\n");
+    assert_eq!(filter(&cache, "cf"), None);
+
+    for item in ["a", ""] {
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", item])), ":1\r\n");
+    }
+    assert_eq!(text(run(&cache, &["PEXPIRE", "cf", "100000"])), ":1\r\n");
+    let stored = filter(&cache, "cf").unwrap();
+    assert!(stored.0.is_some());
+
+    let found = run(&cache, &["CF.EXISTS", "cf", "a"]);
+    assert_eq!(found.encode_proto(2), b":1\r\n");
+    assert_eq!(found.encode_proto(3), b"#t\r\n");
+    assert_eq!(text(run(&cache, &["CF.EXISTS", "cf", ""])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["CF.EXISTS", "cf", "b"])), ":0\r\n");
+    // A lookup changes neither a slot nor the TTL.
+    assert_eq!(filter(&cache, "cf").unwrap(), stored);
+
+    // The filter is gone for a read whose clock has reached the expiration.
+    let expire_at = stored.0.unwrap();
+    let lookup = ["CF.EXISTS", "cf", "a"];
+    assert_eq!(read_at(&cache, &lookup, expire_at - 1), ":1\r\n");
+    assert_eq!(read_at(&cache, &lookup, expire_at), ":0\r\n");
+}
+
+#[test]
+fn cf_exists_checks_arity_and_reads_other_types_as_empty() {
+    let cache = MyCache::new(2).unwrap();
+    for args in [&["CF.EXISTS", "cf"][..], &["CF.EXISTS", "cf", "a", "b"]] {
+        assert_eq!(
+            text(run(&cache, args)),
+            "-ERR wrong number of arguments for 'cf.exists' command\r\n",
+            "{args:?}"
+        );
+    }
+
+    // RedisBloom does not reply WRONGTYPE to a lookup.
+    assert_eq!(text(run(&cache, &["SET", "text", "a"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["BF.ADD", "bloom", "a"])), ":1\r\n");
+    for key in ["text", "bloom"] {
+        let reply = run(&cache, &["CF.EXISTS", key, "a"]);
+        assert_eq!(reply.encode_proto(2), b":0\r\n", "{key}");
+        assert_eq!(reply.encode_proto(3), b"#f\r\n", "{key}");
+    }
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$1\r\na\r\n");
+    assert_eq!(text(run(&cache, &["BF.EXISTS", "bloom", "a"])), ":1\r\n");
+}
+
+#[test]
+fn cf_exists_finds_every_stored_item_in_every_sub_filter() {
+    let cache = MyCache::new(2).unwrap();
+    let lookups = |prefix: &str| {
+        (0..3000)
+            .filter(|item| {
+                let item = format!("{prefix}:{item}");
+                text(run(&cache, &["CF.EXISTS", "cf", &item])) == ":1\r\n"
+            })
+            .count()
+    };
+    for item in 0..3000 {
+        let item = format!("stored:{item}");
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", &item])), ":1\r\n");
+    }
+    // The early items stay in the oldest sub-filter, and inserts into a
+    // crowded sub-filter moved fingerprints to their other bucket.
+    assert!(filter(&cache, "cf").unwrap().1.filter_count() > 2);
+
+    // Without deletions a cuckoo filter has no false negatives.
+    assert_eq!(lookups("stored"), 3000);
+    // One-byte fingerprints give some false positives, but only a few.
+    let false_positives = lookups("absent");
+    assert!((1..300).contains(&false_positives), "{false_positives}");
+}
+
+#[test]
+fn cf_exists_inside_exec_and_lua_sees_the_writes_before_it() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["CF.EXISTS", "cf", "a"],
+        &["CF.ADD", "cf", "a"],
+        &["CF.EXISTS", "cf", "a"],
+        &["CF.EXISTS", "text", "a"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    assert_eq!(reply.encode_proto(2), b"*4\r\n:0\r\n:1\r\n:1\r\n:0\r\n");
+    assert_eq!(reply.encode_proto(3), b"*4\r\n#f\r\n#t\r\n#t\r\n#f\r\n");
+
+    // Scripts speak RESP2 unless they ask otherwise: the reply is 0 or 1.
+    let add_once = |item, clock| text(apply(&cache, eval(ADD_ONCE, &["cf"], &[item]), clock, None));
+    assert_eq!(add_once("b", 20), ":1\r\n");
+    assert_eq!(add_once("b", 30), ":0\r\n");
+    assert_eq!(add_once("a", 40), ":0\r\n");
+    assert_eq!(filter(&cache, "cf").unwrap().1.num_items(), 2);
+}
+
+#[tokio::test]
+async fn cf_exists_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
+    // One replica applies the log normally; the other is in the snapshot
+    // `Start` phase, where each CF.ADD publishes a changed copy of the filter
+    // that the next lookup has to read.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let full = dump(&snapshotting).await;
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut added = 0;
+    let mut clock = 0;
+    for step in 0..2000 {
+        // The last 500 items repeat earlier ones, so the script skips them.
+        let item = format!("item:{}", step % 1500);
+        clock += 1;
+        let expected = text(apply(
+            &plain,
+            eval(ADD_ONCE, &["cf"], &[&item]),
+            clock,
+            None,
+        ));
+        let recorded = queue.len();
+        let reply = text(apply(
+            &snapshotting,
+            eval(ADD_ONCE, &["cf"], &[&item]),
+            clock,
+            Some((&mut queue, &mut revision)),
+        ));
+        assert_eq!(reply, expected, "{item}");
+        // The lookup is not recorded; the CF.ADD it allowed is.
+        let wrote = usize::from(reply == ":1\r\n");
+        assert_eq!(queue.len(), recorded + wrote, "{item}");
+        assert!(step < 1500 || wrote == 0, "{item}");
+        added += wrote;
+    }
+    // A few first-time items were skipped as false positives. Every replica
+    // has to skip the same ones.
+    assert!((1350..1500).contains(&added), "{added}");
+    let expected = filter(&plain, "cf").unwrap();
+    assert_eq!(expected.1.num_items(), added as u64);
+    assert!(expected.1.filter_count() > 1);
+    assert_eq!(filter(&snapshotting, "cf").unwrap(), expected);
+    assert!(
+        queue
+            .iter()
+            .all(|delta| matches!(delta.request, BaseOperation::CfAdd(_)))
+    );
+
+    // Lookups alone take no record and no revision, and create no key.
+    let before = (queue.len(), revision);
+    let lookups = exec(&[&["CF.EXISTS", "cf", "item:1"], &["CF.EXISTS", "none", "a"]]);
+    let reply = apply(
+        &snapshotting,
+        lookups,
+        clock + 1,
+        Some((&mut queue, &mut revision)),
+    );
+    assert_eq!(reply.encode_proto(2), b"*2\r\n:1\r\n:0\r\n");
+    assert_eq!((queue.len(), revision), before);
+    assert_eq!(filter(&snapshotting, "none"), None);
+
+    // The snapshot taken before these writes plus the records gives the live
+    // filter, so replay does not need the lookups.
+    let restored = restore(&full, &queue, clock).await;
+    assert_eq!(filter(&restored, "cf").unwrap(), expected);
+}
+
+#[test]
+fn cf_exists_never_observes_an_insert_in_progress() {
+    // An insert into a crowded sub-filter moves fingerprints between buckets
+    // before it settles. A lease read runs beside the apply thread and must see
+    // the filter only before or after such an insert, as it would in Redis.
+    let cache = MyCache::new(2).unwrap();
+    for item in 0..800 {
+        let item = format!("old:{item}");
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", &item])), ":1\r\n");
+    }
+    let lookups = (0..800)
+        .map(|item| command(&["CF.EXISTS", "cf", &format!("old:{item}")]))
+        .collect::<Vec<_>>();
+    let inserts = (0..4000)
+        .map(|item| command(&["CF.ADD", "cf", &format!("new:{item}")]))
+        .collect::<Vec<_>>();
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    for lookup in &lookups {
+                        let Operation::Read(read) = lookup.clone() else {
+                            unreachable!()
+                        };
+                        assert_eq!(text(read_request(&cache, read, 0, 1_000)), ":1\r\n");
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // The second half runs in the snapshot `Start` phase, where an insert
+        // changes a copy and then publishes it.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        for (step, insert) in inserts.into_iter().enumerate() {
+            let snapshot = (step >= 2000).then_some((&mut queue, &mut revision));
+            let reply = apply(&cache, insert, 2_000 + step as u64, snapshot);
+            assert_eq!(text(reply), ":1\r\n", "{step}");
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert_eq!(filter(&cache, "cf").unwrap().1.num_items(), 4800);
 }
