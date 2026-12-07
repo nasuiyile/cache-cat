@@ -226,6 +226,7 @@ fn base_request_inner(
         BaseOperation::XGroup(param) => my_cache.x_group(param, update),
         BaseOperation::GeoAdd(param) => my_cache.execute_compute(param, update),
         BaseOperation::CfAdd(param) => my_cache.execute_compute(param, update),
+        BaseOperation::CfDel(param) => my_cache.execute_compute(param, update),
     }
 }
 

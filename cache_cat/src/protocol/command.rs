@@ -17,6 +17,7 @@ use crate::protocol::bitmap::bitpos::BitPosCommand;
 use crate::protocol::bitmap::getbit::GetBitCommand;
 use crate::protocol::bitmap::setbit::SetBitCommand;
 use crate::protocol::cf::cf_add::CfAddCommand;
+use crate::protocol::cf::cf_del::CfDelCommand;
 use crate::protocol::cf::cf_exists::CfExistsCommand;
 use crate::protocol::connection::auth::AuthCommand;
 use crate::protocol::connection::client::core::ClientCommand;
@@ -504,6 +505,7 @@ impl CommandFactory {
         factory.register("BF.LOADCHUNK", BfLoadChunkCommand);
         factory.register("CF.ADD", CfAddCommand);
         factory.register("CF.EXISTS", CfExistsCommand);
+        factory.register("CF.DEL", CfDelCommand);
         // Stream
         factory.register("XADD", XAddCommand);
         factory.register("XREAD", XReadCommand);

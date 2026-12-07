@@ -1,6 +1,6 @@
 use crate::error::{CacheCatError, ProtocolError};
 use crate::mocha::EntrySnapshot;
-use crate::protocol::cf::lookup_filter;
+use crate::protocol::cf::existing_filter;
 use crate::protocol::command::{Client, Command};
 use crate::protocol::raft_command::{RaftCommand, ReadRaftCommand};
 use crate::raft::network::redis_server::RedisServer;
@@ -57,8 +57,8 @@ impl ReadCommand for CfExistsParams {
     /// it is the same on every replica and needs no clock: the item is hashed
     /// once and its two buckets are checked in each sub-filter.
     fn execute(&self, value: Option<EntrySnapshot<MyValue>>) -> Value {
-        let exists =
-            lookup_filter(value.as_ref()).is_some_and(|filter| filter.read().contains(&self.item));
+        let exists = existing_filter(value.as_ref())
+            .is_some_and(|filter| filter.read().contains(&self.item));
 
         Value::Boolean(exists)
     }

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const MAX_EXPANSIONS: &str = "-Maximum expansions reached\r\n";
+const NOT_FOUND: &str = "-Not found\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -656,4 +657,360 @@ fn cf_exists_never_observes_an_insert_in_progress() {
         done.store(true, Ordering::Release);
     });
     assert_eq!(filter(&cache, "cf").unwrap().1.num_items(), 4800);
+}
+
+#[test]
+fn cf_del_removes_one_copy_at_a_time_and_keeps_the_key() {
+    let cache = MyCache::new(2).unwrap();
+    for item in ["a", "a", "b"] {
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", item])), ":1\r\n");
+    }
+    assert_eq!(text(run(&cache, &["PEXPIRE", "cf", "100000"])), ":1\r\n");
+    let (ttl, _) = filter(&cache, "cf").unwrap();
+    assert!(ttl.is_some());
+
+    let deleted = run(&cache, &["CF.DEL", "cf", "a"]);
+    assert_eq!(deleted.encode_proto(2), b":1\r\n");
+    assert_eq!(deleted.encode_proto(3), b"#t\r\n");
+    // The second copy is still there.
+    assert_eq!(text(run(&cache, &["CF.EXISTS", "cf", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["CF.DEL", "cf", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["CF.EXISTS", "cf", "a"])), ":0\r\n");
+
+    let unchanged = filter(&cache, "cf").unwrap();
+    let missing = run(&cache, &["CF.DEL", "cf", "a"]);
+    assert_eq!(missing.encode_proto(2), b":0\r\n");
+    assert_eq!(missing.encode_proto(3), b"#f\r\n");
+    assert_eq!(filter(&cache, "cf").unwrap(), unchanged);
+
+    // Deleting the last item leaves an empty filter under the key and its TTL.
+    assert_eq!(text(run(&cache, &["CF.DEL", "cf", "b"])), ":1\r\n");
+    let (kept, stored) = filter(&cache, "cf").unwrap();
+    assert_eq!(kept, ttl);
+    assert_eq!((stored.num_items(), stored.filter_count()), (0, 1));
+    assert_eq!(text(run(&cache, &["TYPE", "cf"])), "+MBbloomCF\r\n");
+}
+
+#[test]
+fn cf_del_checks_arity_and_reports_a_missing_or_other_key_as_not_found() {
+    let cache = MyCache::new(2).unwrap();
+    for args in [&["CF.DEL", "cf"][..], &["CF.DEL", "cf", "a", "b"]] {
+        assert_eq!(
+            text(run(&cache, args)),
+            "-ERR wrong number of arguments for 'cf.del' command\r\n",
+            "{args:?}"
+        );
+    }
+
+    let missing = run(&cache, &["CF.DEL", "cf", "a"]);
+    assert_eq!(
+        String::from_utf8(missing.encode_proto(2)).unwrap(),
+        NOT_FOUND
+    );
+    assert_eq!(
+        String::from_utf8(missing.encode_proto(3)).unwrap(),
+        NOT_FOUND
+    );
+    assert_eq!(filter(&cache, "cf"), None);
+
+    // RedisBloom does not reply WRONGTYPE here either.
+    assert_eq!(text(run(&cache, &["SET", "text", "a"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["BF.ADD", "bloom", "a"])), ":1\r\n");
+    for key in ["text", "bloom"] {
+        assert_eq!(text(run(&cache, &["CF.DEL", key, "a"])), NOT_FOUND, "{key}");
+    }
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$1\r\na\r\n");
+    assert_eq!(text(run(&cache, &["BF.EXISTS", "bloom", "a"])), ":1\r\n");
+}
+
+#[test]
+fn cf_del_compacts_and_lets_a_full_chain_take_items_again() {
+    let cache = MyCache::new(2).unwrap();
+    let shape = || {
+        let (_, stored) = filter(&cache, "cf").unwrap();
+        (stored.num_items(), stored.filter_count())
+    };
+    // 31 sub-filters with four copies each and a 32nd with one.
+    for _ in 0..125 {
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", "dup"])), ":1\r\n");
+    }
+    assert_eq!(shape(), (125, 32));
+
+    // Copies leave from the newest sub-filter. Eleven deletions empty three
+    // sub-filters but stay within a tenth of the 114 items left, so nothing is
+    // compacted and the chain still counts as fully expanded.
+    for _ in 0..11 {
+        assert_eq!(text(run(&cache, &["CF.DEL", "cf", "dup"])), ":1\r\n");
+    }
+    assert_eq!(shape(), (114, 32));
+    assert_eq!(text(run(&cache, &["CF.ADD", "cf", "dup"])), MAX_EXPANSIONS);
+
+    // The twelfth exceeds a tenth of 113. Compaction drops the three empty
+    // sub-filters and stops at the 29th: its last copy fits nowhere older.
+    assert_eq!(text(run(&cache, &["CF.DEL", "cf", "dup"])), ":1\r\n");
+    assert_eq!(shape(), (113, 29));
+    assert_eq!(text(run(&cache, &["CF.ADD", "cf", "dup"])), ":1\r\n");
+    assert_eq!(shape(), (114, 29));
+}
+
+#[test]
+fn cf_del_runs_inside_exec_and_lua() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["CF.ADD", "cf", "a"],
+        &["CF.DEL", "cf", "a"],
+        &["CF.EXISTS", "cf", "a"],
+        &["CF.DEL", "cf", "a"],
+        &["CF.DEL", "none", "a"],
+        &["CF.DEL", "text", "a"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    assert_eq!(
+        String::from_utf8(reply.encode_proto(2)).unwrap(),
+        format!("*6\r\n:1\r\n:1\r\n:0\r\n:0\r\n{NOT_FOUND}{NOT_FOUND}")
+    );
+    assert_eq!(
+        String::from_utf8(reply.encode_proto(3)).unwrap(),
+        format!("*6\r\n#t\r\n#t\r\n#f\r\n#f\r\n{NOT_FOUND}{NOT_FOUND}")
+    );
+
+    // Scripts speak RESP2 unless they ask otherwise: the reply is 0 or 1.
+    let script = eval(
+        "for i = 1, 3 do redis.call('CF.ADD', KEYS[1], ARGV[1]) end \
+         local deleted = 0 \
+         while redis.call('CF.DEL', KEYS[1], ARGV[1]) == 1 do deleted = deleted + 1 end \
+         return deleted",
+        &["cf"],
+        &["b"],
+    );
+    assert_eq!(text(apply(&cache, script, 20, None)), ":3\r\n");
+    assert_eq!(filter(&cache, "cf").unwrap().1.num_items(), 0);
+
+    let refused = eval("return redis.pcall('CF.DEL', KEYS[1], 'a')", &["none"], &[]);
+    assert_eq!(text(apply(&cache, refused, 30, None)), NOT_FOUND);
+    assert_eq!(filter(&cache, "none"), None);
+}
+
+#[test]
+fn cf_del_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
+    // One replica deletes and compacts in place; the other is in the snapshot
+    // `Start` phase and works on copies, which it drops whenever a command
+    // reports no change.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+
+    let mut operations = Vec::new();
+    let mut push = |command: &str, key: &str, item: String| {
+        operations.push(vec![command.to_string(), key.to_string(), item]);
+    };
+    for item in 0..2500 {
+        push("CF.ADD", "grow", format!("item:{item}"));
+    }
+    for step in 0..3000 {
+        // After 2500 steps the items repeat: those deletions find nothing.
+        push("CF.DEL", "grow", format!("item:{}", step * 7 % 2500));
+        if step % 5 == 0 {
+            push("CF.ADD", "grow", format!("again:{step}"));
+        }
+        if step % 500 == 0 {
+            push("CF.DEL", "none", format!("item:{step}"));
+        }
+    }
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let (mut misses, mut not_found, mut widest) = (0, 0, 0);
+    for (step, args) in operations.iter().enumerate() {
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let clock = step as u64 + 1;
+        let expected = text(apply(&plain, command(&args), clock, None));
+        let recorded = (queue.len(), revision);
+        let reply = text(apply(
+            &snapshotting,
+            command(&args),
+            clock,
+            Some((&mut queue, &mut revision)),
+        ));
+        assert_eq!(reply, expected, "{args:?}");
+        match reply.as_str() {
+            // Every change is recorded as the command that made it.
+            ":1\r\n" => assert_eq!(queue.len(), recorded.0 + 1, "{args:?}"),
+            // A deletion that found nothing leaves no record and no revision.
+            ":0\r\n" | NOT_FOUND => {
+                assert_eq!((queue.len(), revision), recorded, "{args:?}");
+                misses += usize::from(reply == ":0\r\n");
+                not_found += usize::from(reply == NOT_FOUND);
+            }
+            other => panic!("{args:?}: {other}"),
+        }
+        widest = widest.max(filter(&plain, "grow").unwrap().1.filter_count());
+    }
+    assert!(misses > 0);
+    assert_eq!(not_found, 6);
+
+    // Compaction folded the chain on both replicas in the same way.
+    let expected = filter(&plain, "grow").unwrap();
+    assert!(widest > 2 && expected.1.filter_count() < widest);
+    assert_eq!(filter(&snapshotting, "grow").unwrap(), expected);
+    assert_eq!(filter(&snapshotting, "none"), None);
+}
+
+#[tokio::test]
+async fn cf_del_snapshot_cas_replays_every_scan_cut() {
+    let cache = MyCache::new(2).unwrap();
+    let mut clock = 0;
+    let mut tick = || {
+        clock += 1;
+        clock
+    };
+    // `kept` has two sub-filters before the scan starts, so the deletions
+    // during the scan cross the compaction threshold more than once.
+    for item in 0..1500 {
+        let args = ["CF.ADD", "kept", &format!("old:{item}")];
+        assert_eq!(text(apply(&cache, command(&args), tick(), None)), ":1\r\n");
+    }
+    for _ in 0..3 {
+        apply(&cache, command(&["CF.ADD", "gone", "a"]), tick(), None);
+    }
+    apply(
+        &cache,
+        command(&["PEXPIRE", "kept", "100000000"]),
+        tick(),
+        None,
+    );
+    assert_eq!(filter(&cache, "kept").unwrap().1.filter_count(), 2);
+
+    let batch = (1..=150)
+        .map(|item| vec!["CF.DEL".to_string(), "kept".into(), format!("old:{item}")])
+        .collect::<Vec<_>>();
+    let batch = batch
+        .iter()
+        .map(|args| args.iter().map(String::as_str).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let batch = batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let delete_range = "local deleted = 0 \
+                        for i = tonumber(ARGV[1]), tonumber(ARGV[2]) do \
+                          deleted = deleted + redis.call('CF.DEL', KEYS[1], 'old:' .. i) \
+                        end \
+                        return deleted";
+    let operations = [
+        (command(&["CF.DEL", "kept", "old:0"]), 1),
+        (exec(&batch), 150),
+        (eval(delete_range, &["kept"], &["151", "700"]), 550),
+        (command(&["CF.ADD", "kept", "new"]), 0),
+        (command(&["CF.DEL", "gone", "a"]), 1),
+        (command(&["CF.DEL", "gone", "a"]), 1),
+        (command(&["CF.DEL", "gone", "a"]), 1),
+        (command(&["DEL", "gone"]), 0),
+        (command(&["CF.ADD", "gone", "b"]), 0),
+        (command(&["CF.DEL", "gone", "b"]), 1),
+        (eval(delete_range, &["kept"], &["701", "1400"]), 700),
+    ];
+
+    let mut cuts = vec![dump(&cache).await];
+    let mut queue = Vec::new();
+    let mut revision = 7;
+    let mut deletions = 0;
+    for (operation, deleted) in operations {
+        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
+        deletions += deleted;
+        cuts.push(dump(&cache).await);
+    }
+
+    // Each successful CF.DEL is recorded as itself, inside EXEC and Lua as well.
+    let recorded = queue
+        .iter()
+        .filter(|delta| matches!(delta.request, BaseOperation::CfDel(_)))
+        .count();
+    assert_eq!(recorded, deletions);
+    assert_eq!(queue.len(), recorded + 3);
+
+    // A CF.DEL that deletes nothing leaves no record and takes no revision.
+    apply(&cache, command(&["SET", "text", "value"]), tick(), None);
+    let before = (queue.len(), revision);
+    for (key, expected) in [("kept", ":0\r\n"), ("none", NOT_FOUND), ("text", NOT_FOUND)] {
+        let reply = apply(
+            &cache,
+            command(&["CF.DEL", key, "old:0"]),
+            tick(),
+            Some((&mut queue, &mut revision)),
+        );
+        assert_eq!(text(reply), expected, "{key}");
+        assert_eq!((queue.len(), revision), before, "{key}");
+    }
+
+    let keys = ["kept", "gone", "none"];
+    let expected = keys.map(|key| filter(&cache, key));
+    let (ttl, kept) = expected[0].clone().unwrap();
+    assert!(ttl.is_some());
+    // 99 old items and the new one are left, back in a single sub-filter.
+    assert_eq!((kept.num_items(), kept.filter_count()), (100, 1));
+    assert_eq!(expected[1].as_ref().unwrap().1.num_items(), 0);
+    assert_eq!(expected[2], None);
+    for (cut, full) in cuts.iter().enumerate() {
+        let restored = restore(full, &queue, cache.get_write_clock()).await;
+        let actual = keys.map(|key| filter(&restored, key));
+        assert_eq!(actual, expected, "scan after operation {cut}");
+    }
+}
+
+#[test]
+fn cf_exists_never_observes_a_delete_or_compaction_in_progress() {
+    // Compaction moves the fingerprints of items that stay into other
+    // sub-filters. A lease read beside the apply thread must find those items
+    // at every moment, as it would in Redis.
+    let cache = MyCache::new(2).unwrap();
+    let add = |item: String| assert_eq!(text(run(&cache, &["CF.ADD", "cf", &item])), ":1\r\n");
+    for item in 0..3000 {
+        add(format!("drop:{item}"));
+        if item % 4 == 0 {
+            add(format!("keep:{item}"));
+        }
+    }
+    let sub_filters = filter(&cache, "cf").unwrap().1.filter_count();
+    assert!(sub_filters > 2);
+
+    let lookups = (0..3000)
+        .step_by(4)
+        .map(|item| command(&["CF.EXISTS", "cf", &format!("keep:{item}")]))
+        .collect::<Vec<_>>();
+    let deletions = (0..3000)
+        .map(|item| command(&["CF.DEL", "cf", &format!("drop:{item}")]))
+        .collect::<Vec<_>>();
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    for lookup in &lookups {
+                        let Operation::Read(read) = lookup.clone() else {
+                            unreachable!()
+                        };
+                        assert_eq!(text(read_request(&cache, read, 0, 1_000)), ":1\r\n");
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // The second half runs in the snapshot `Start` phase, where a deletion
+        // changes a copy and then publishes it.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        for (step, deletion) in deletions.into_iter().enumerate() {
+            let snapshot = (step >= 1500).then_some((&mut queue, &mut revision));
+            let reply = apply(&cache, deletion, 2_000 + step as u64, snapshot);
+            assert_eq!(text(reply), ":1\r\n", "{step}");
+        }
+        done.store(true, Ordering::Release);
+    });
+    let (_, stored) = filter(&cache, "cf").unwrap();
+    assert_eq!(stored.num_items(), 750);
+    assert!(stored.filter_count() < sub_filters);
 }

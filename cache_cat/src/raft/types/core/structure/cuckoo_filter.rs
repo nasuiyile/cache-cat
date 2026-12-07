@@ -1,8 +1,9 @@
 //! Cuckoo filter with the bucket layout of RedisBloom's `cuckoo.c` (v8.12.0).
 //!
 //! Every byte of a filter is replicated state. Items are hashed with a fixed
-//! seed, eviction picks its victims round-robin instead of at random, and no
-//! result may depend on the node that computes it (allocation failure, runtime
+//! seed, eviction picks its victims round-robin instead of at random, deletion
+//! and compaction visit sub-filters and slots in a fixed order, and no result
+//! may depend on the node that computes it (allocation failure, runtime
 //! configuration). The same commands therefore produce the same bytes on every
 //! replica and during snapshot replay.
 
@@ -30,6 +31,12 @@ pub const CUCKOO_MAX_EXPANSIONS: usize = 32;
 const SUB_FILTER_MAX_BYTES: u64 = 1 << 32;
 
 const EMPTY_SLOT: u8 = 0;
+
+/// A deletion compacts the filter once the deletions since the last compaction
+/// exceed this share of the stored items. RedisBloom compares in double
+/// precision, and so does this engine: one IEEE multiplication and comparison
+/// give the same answer on every node.
+const COMPACT_DELETED_SHARE: f64 = 0.10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CuckooError {
@@ -183,6 +190,34 @@ impl CuckooFilter {
             .any(|filter| filter.contains(&lookup, bucket_size))
     }
 
+    /// Removes one stored copy of `item` and reports whether there was one
+    /// (`CuckooFilter_Delete`). Sub-filters are searched from the newest back.
+    /// A miss leaves every byte of the filter as it was.
+    ///
+    /// The filter cannot tell items with the same fingerprint and buckets
+    /// apart, so deleting an item that was never inserted may remove another
+    /// item's copy.
+    pub fn delete(&mut self, item: &[u8]) -> bool {
+        let lookup = Lookup::new(item);
+        let bucket_size = usize::from(self.bucket_size);
+        let removed = self
+            .filters
+            .iter_mut()
+            .rev()
+            .any(|filter| filter.remove(&lookup, bucket_size));
+        if !removed {
+            return false;
+        }
+        self.num_items = self.num_items.wrapping_sub(1);
+        self.num_deletes = self.num_deletes.wrapping_add(1);
+        if self.filters.len() > 1
+            && self.num_deletes as f64 > self.num_items as f64 * COMPACT_DELETED_SHARE
+        {
+            self.compact();
+        }
+        true
+    }
+
     pub fn num_items(&self) -> u64 {
         self.num_items
     }
@@ -200,6 +235,24 @@ impl CuckooFilter {
         self.filters.iter().fold(table, |total, filter| {
             total.saturating_add(filter.slots.capacity())
         })
+    }
+
+    /// Moves fingerprints into free slots of older sub-filters and drops the
+    /// newest sub-filter each time it ends up empty (`CuckooFilter_Compact` as
+    /// a deletion calls it). The pass stops at the first sub-filter that keeps
+    /// a fingerprint, since nothing older can be dropped then; the fingerprints
+    /// it did move stay moved.
+    fn compact(&mut self) {
+        let bucket_size = usize::from(self.bucket_size);
+        while self.filters.len() > 1 {
+            let newest = self.filters.len() - 1;
+            let (older, newer) = self.filters.split_at_mut(newest);
+            if !newer[0].relocate_into(older, bucket_size) {
+                break;
+            }
+            self.filters.pop();
+        }
+        self.num_deletes = 0;
     }
 
     /// Appends an empty sub-filter (`CuckooFilter_Grow`). Integer arithmetic
@@ -250,6 +303,55 @@ impl SubFilter {
             let start = (hash % self.num_buckets) as usize * bucket_size;
             self.slots[start..start + bucket_size].contains(&lookup.fingerprint)
         })
+    }
+
+    /// Empties the first slot that holds the item's fingerprint, `h1`'s bucket
+    /// first (`Filter_Delete`).
+    fn remove(&mut self, lookup: &Lookup, bucket_size: usize) -> bool {
+        [lookup.h1, lookup.h2].into_iter().any(|hash| {
+            let start = (hash % self.num_buckets) as usize * bucket_size;
+            let stored = self.slots[start..start + bucket_size]
+                .iter_mut()
+                .find(|slot| **slot == lookup.fingerprint);
+            match stored {
+                Some(slot) => {
+                    *slot = EMPTY_SLOT;
+                    true
+                }
+                None => false,
+            }
+        })
+    }
+
+    /// Moves every fingerprint to the first of the `older` sub-filters, oldest
+    /// first, that has a free slot in one of its two buckets, and reports
+    /// whether none was left behind (`CuckooFilter_CompactSingle`). Slots are
+    /// visited in index order.
+    ///
+    /// A fingerprint is placed by its bucket index here, not by the item's
+    /// hash, which is no longer known. Both lead to the same two buckets in an
+    /// older sub-filter because its bucket count divides this one's.
+    fn relocate_into(&mut self, older: &mut [SubFilter], bucket_size: usize) -> bool {
+        let mut emptied = true;
+        for (bucket, slots) in self.slots.chunks_exact_mut(bucket_size).enumerate() {
+            let bucket = bucket as u64;
+            for slot in slots.iter_mut().filter(|slot| **slot != EMPTY_SLOT) {
+                let lookup = Lookup {
+                    h1: bucket,
+                    h2: alt_hash(*slot, bucket),
+                    fingerprint: *slot,
+                };
+                let free = older.iter_mut().find_map(|filter| {
+                    let free = filter.free_slot(&lookup, bucket_size)?;
+                    Some(&mut filter.slots[free])
+                });
+                match free {
+                    Some(free) => *free = std::mem::replace(slot, EMPTY_SLOT),
+                    None => emptied = false,
+                }
+            }
+        }
+        emptied
     }
 
     /// Makes room by pushing stored fingerprints to their other bucket
@@ -501,6 +603,192 @@ mod tests {
         let before = filter.clone();
         assert_eq!(filter.insert(b""), Err(CuckooError::TooLarge));
         assert_eq!(filter, before);
+    }
+
+    /// Fingerprints in the newest sub-filter that an older one has room for.
+    fn relocatable(filter: &CuckooFilter) -> usize {
+        let bucket_size = usize::from(filter.bucket_size);
+        let (newest, older) = filter.filters.split_last().unwrap();
+        newest
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(index, &fingerprint)| {
+                let bucket = (index / bucket_size) as u64;
+                let lookup = Lookup {
+                    h1: bucket,
+                    h2: alt_hash(fingerprint, bucket),
+                    fingerprint,
+                };
+                fingerprint != EMPTY_SLOT
+                    && older
+                        .iter()
+                        .any(|filter| filter.free_slot(&lookup, bucket_size).is_some())
+            })
+            .count()
+    }
+
+    #[test]
+    fn delete_empties_one_slot_at_a_time_first_bucket_first() {
+        // Four copies of the empty item: slots 0 and 1 are its first bucket,
+        // 810 and 811 its second.
+        let mut filter = CuckooFilter::redis_default().unwrap();
+        for _ in 0..4 {
+            filter.insert(b"").unwrap();
+        }
+        for (deleted, slot) in [0, 1, 810, 811].into_iter().enumerate() {
+            assert_eq!(filter.filters[0].slots[slot], 1);
+            assert!(filter.delete(b""));
+            assert_eq!(filter.filters[0].slots[slot], EMPTY_SLOT);
+            assert_eq!(filter.num_items(), 3 - deleted as u64);
+            // A single sub-filter is never compacted, so the count keeps rising.
+            assert_eq!(filter.num_deletes, deleted as u64 + 1);
+        }
+        assert!(!filter.contains(b""));
+
+        // A miss changes nothing, in an empty filter or beside other items.
+        filter.insert(b"other").unwrap();
+        let before = filter.clone();
+        assert!(!filter.contains(b"") && !filter.delete(b""));
+        assert_eq!(filter, before);
+    }
+
+    #[test]
+    fn delete_takes_the_newest_copy_and_drops_the_emptied_sub_filter() {
+        let mut filter = CuckooFilter::redis_default().unwrap();
+        for _ in 0..4 {
+            filter.insert(b"").unwrap();
+        }
+        let four_copies = filter.clone();
+        filter.insert(b"").unwrap();
+        assert_eq!(filter.filter_count(), 2);
+
+        // One deletion against four remaining items is over the threshold. The
+        // copy came out of the second sub-filter, which is empty and goes away.
+        assert!(filter.delete(b""));
+        assert_eq!(filter, four_copies);
+    }
+
+    #[test]
+    fn compaction_starts_once_deletions_exceed_a_tenth_of_the_items() {
+        let mut filter = CuckooFilter::redis_default().unwrap();
+        let items = items(1500);
+        for item in &items {
+            filter.insert(item).unwrap();
+        }
+        assert_eq!(filter.filter_count(), 2);
+
+        // d deletions exceed (1500 - d) / 10 from d = 137 on.
+        for (deleted, item) in items.iter().take(136).enumerate() {
+            assert_eq!(filter.num_deletes, deleted as u64);
+            assert!(filter.delete(item));
+        }
+        assert_eq!(filter.num_deletes, 136);
+        assert!(relocatable(&filter) > 0);
+        let first_before = filter.filters[0].clone();
+
+        assert!(filter.delete(&items[136]));
+        assert_eq!(filter.num_deletes, 0);
+        // The pass could not empty the second sub-filter, but it moved every
+        // fingerprint the first one had room for.
+        assert_eq!(filter.filter_count(), 2);
+        assert_eq!(relocatable(&filter), 0);
+        assert_ne!(filter.filters[0], first_before);
+        assert_eq!((filter.num_items(), stored(&filter)), (1363, 1363));
+        assert!(items[137..].iter().all(|item| filter.contains(item)));
+    }
+
+    #[test]
+    fn compaction_places_a_fingerprint_by_its_bucket_index() {
+        // Two buckets of two slots. Four copies of the empty item (fingerprint
+        // 1) fill the first sub-filter, so `item` goes to the first slot of its
+        // `h1` bucket in a second one. Deleting a copy of the empty item then
+        // frees slot 0 of the first sub-filter and starts a compaction.
+        let compacted = |h1_bucket: u64, odd_fingerprint: bool| {
+            let item = items(1000)
+                .into_iter()
+                .find(|item| {
+                    let lookup = Lookup::new(item);
+                    lookup.fingerprint != 1
+                        && lookup.h1 % 2 == h1_bucket
+                        && (lookup.fingerprint % 2 == 1) == odd_fingerprint
+                })
+                .unwrap();
+            let fingerprint = Lookup::new(&item).fingerprint;
+            let mut filter = CuckooFilter::new(4, 2, 1, 1).unwrap();
+            for _ in 0..4 {
+                filter.insert(b"").unwrap();
+            }
+            filter.insert(&item).unwrap();
+            let mut second = [EMPTY_SLOT; 4];
+            second[h1_bucket as usize * 2] = fingerprint;
+            assert_eq!(filter.filters[0].slots, [1, 1, 1, 1]);
+            assert_eq!(filter.filters[1].slots, second);
+
+            assert!(filter.delete(b""));
+            assert_eq!((filter.num_items(), filter.num_deletes), (4, 0));
+            assert!(filter.contains(&item) && filter.contains(b""));
+            let slots = filter
+                .filters
+                .iter()
+                .map(|filter| filter.slots.clone())
+                .collect::<Vec<_>>();
+            (fingerprint, second.to_vec(), slots)
+        };
+
+        // The fingerprint sits in bucket 0, where the slot was freed.
+        let (fingerprint, _, slots) = compacted(0, true);
+        assert_eq!(slots, [[fingerprint, 1, 1, 1]]);
+        // Bucket 1 is full; an odd fingerprint has bucket 0 as its other bucket.
+        let (fingerprint, _, slots) = compacted(1, true);
+        assert_eq!(slots, [[fingerprint, 1, 1, 1]]);
+        // An even fingerprint maps bucket 1 to itself: there is no room, and
+        // the second sub-filter stays as it was.
+        let (_, second, slots) = compacted(1, false);
+        assert_eq!(slots, [vec![EMPTY_SLOT, 1, 1, 1], second]);
+    }
+
+    #[test]
+    fn deleting_keeps_every_remaining_item_until_the_filter_is_empty() {
+        // Equal sub-filters, growing ones, and one-slot buckets.
+        for (capacity, bucket_size, expansion) in [(1024, 2, 1), (64, 4, 2), (16, 1, 4)] {
+            let build = || {
+                let mut filter = CuckooFilter::new(capacity, bucket_size, 20, expansion).unwrap();
+                for item in items(1500) {
+                    filter.insert(&item).unwrap();
+                }
+                filter
+            };
+            let items = items(1500);
+            let mut filter = build();
+            let mut replica = build();
+            let sub_filters = filter.filter_count();
+            assert!(sub_filters > 1);
+
+            // An order unrelated to the insertion order.
+            let order = (0..1500).map(|step| step * 7 % 1500).collect::<Vec<_>>();
+            for (deleted, &index) in order.iter().enumerate() {
+                assert!(filter.delete(&items[index]));
+                assert!(replica.delete(&items[index]));
+                assert_eq!(filter.num_items(), (1499 - deleted) as u64);
+                assert_eq!(stored(&filter), filter.num_items());
+                assert!(filter.filter_count() <= sub_filters);
+                if deleted % 50 == 0 {
+                    assert_eq!(filter, replica);
+                    let remaining = &order[deleted + 1..];
+                    assert!(
+                        remaining
+                            .iter()
+                            .all(|&index| filter.contains(&items[index]))
+                    );
+                }
+            }
+            // Some compaction folded the chain into one sub-filter. From then
+            // on nothing is compacted and the deletions only count up.
+            assert_eq!(filter.filter_count(), 1);
+            assert!(filter.num_deletes > 0);
+            assert_eq!(filter, replica);
+        }
     }
 
     #[test]

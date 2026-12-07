@@ -1,8 +1,9 @@
 use crate::error::ProtocolError;
 use crate::raft::types::core::structure::cuckoo_filter::CuckooError;
 
-/// RedisBloom sends this reply, like `Filter is full`, without an `ERR` prefix.
+/// RedisBloom sends these replies, like `Filter is full`, without an `ERR` prefix.
 pub(super) const MAX_EXPANSIONS_REACHED: &str = "Maximum expansions reached";
+pub(super) const NOT_FOUND: &str = "Not found";
 
 /// RedisBloom words the same engine failure differently while a filter is
 /// created and while an item is inserted.

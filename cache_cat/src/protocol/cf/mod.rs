@@ -8,14 +8,15 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 
 pub mod cf_add;
+pub mod cf_del;
 pub mod cf_exists;
 mod error;
 
-/// The filter a lookup command (CF.EXISTS, CF.MEXISTS, CF.COUNT) reads.
-/// RedisBloom answers these for a missing key, and for a key that holds
-/// another type, as it does for a filter without the item. Neither case is an
-/// error, WRONGTYPE included, and both are `None` here.
-fn lookup_filter(entry: Option<&EntrySnapshot<MyValue>>) -> Option<&Arc<RwLock<CuckooFilter>>> {
+/// The cuckoo filter stored at a key, for the commands that RedisBloom lets
+/// treat a missing key and a key of another type alike, without WRONGTYPE.
+/// Both are `None` here. The lookups (CF.EXISTS, CF.MEXISTS, CF.COUNT) answer
+/// as for a filter without the item; CF.DEL replies `Not found`.
+fn existing_filter(entry: Option<&EntrySnapshot<MyValue>>) -> Option<&Arc<RwLock<CuckooFilter>>> {
     match &entry?.value.data {
         ValueObject::Cuckoo(filter) => Some(filter),
         _ => None,
