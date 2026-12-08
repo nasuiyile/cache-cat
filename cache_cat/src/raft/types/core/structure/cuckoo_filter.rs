@@ -190,6 +190,18 @@ impl CuckooFilter {
             .any(|filter| filter.contains(&lookup, bucket_size))
     }
 
+    /// How many stored fingerprints match `item` (`CuckooFilter_Count`). Other
+    /// items can share its fingerprint and buckets, so this is an upper bound
+    /// on the copies of the item. Every sub-filter is visited.
+    pub fn count(&self, item: &[u8]) -> u64 {
+        let lookup = Lookup::new(item);
+        let bucket_size = usize::from(self.bucket_size);
+        self.filters
+            .iter()
+            .map(|filter| filter.count(&lookup, bucket_size))
+            .sum()
+    }
+
     /// Removes one stored copy of `item` and reports whether there was one
     /// (`CuckooFilter_Delete`). Sub-filters are searched from the newest back.
     /// A miss leaves every byte of the filter as it was.
@@ -303,6 +315,24 @@ impl SubFilter {
             let start = (hash % self.num_buckets) as usize * bucket_size;
             self.slots[start..start + bucket_size].contains(&lookup.fingerprint)
         })
+    }
+
+    /// Slots that hold the item's fingerprint in its two buckets
+    /// (`subFilterCount`). RedisBloom adds up one bucket after the other
+    /// without checking whether both are the same bucket, which is the case
+    /// when the fingerprint is a multiple of the bucket count. A slot of that
+    /// bucket then counts twice, and it does here as well.
+    fn count(&self, lookup: &Lookup, bucket_size: usize) -> u64 {
+        [lookup.h1, lookup.h2]
+            .into_iter()
+            .map(|hash| {
+                let start = (hash % self.num_buckets) as usize * bucket_size;
+                self.slots[start..start + bucket_size]
+                    .iter()
+                    .filter(|&&slot| slot == lookup.fingerprint)
+                    .count() as u64
+            })
+            .sum()
     }
 
     /// Empties the first slot that holds the item's fingerprint, `h1`'s bucket
@@ -603,6 +633,69 @@ mod tests {
         let before = filter.clone();
         assert_eq!(filter.insert(b""), Err(CuckooError::TooLarge));
         assert_eq!(filter, before);
+    }
+
+    #[test]
+    fn count_adds_up_the_matching_slots_of_every_sub_filter() {
+        let mut filter = CuckooFilter::redis_default().unwrap();
+        assert_eq!(filter.count(b""), 0);
+        // Four copies fit into a sub-filter; the ninth opens a third one.
+        for copies in 1..=9 {
+            filter.insert(b"").unwrap();
+            assert_eq!(filter.count(b""), copies);
+        }
+        assert_eq!(filter.filter_count(), 3);
+        assert!(!filter.contains(b"other"));
+        assert_eq!(filter.count(b"other"), 0);
+
+        let before = filter.clone();
+        assert_eq!(filter.count(b""), 9);
+        assert_eq!(filter, before);
+        assert!(filter.delete(b""));
+        assert_eq!(filter.count(b""), 8);
+    }
+
+    #[test]
+    fn count_includes_other_items_with_the_same_fingerprint_and_bucket() {
+        // Eight buckets. A fingerprint that is no multiple of eight has two
+        // different buckets there.
+        let class = |item: &Vec<u8>| {
+            let lookup = Lookup::new(item);
+            (lookup.fingerprint, lookup.h1 % 8)
+        };
+        let items = items(5000);
+        let (first, second) = items
+            .iter()
+            .filter(|item| class(item).0 % 8 != 0)
+            .find_map(|first| {
+                let twin = |other: &&Vec<u8>| *other != first && class(other) == class(first);
+                Some((first, items.iter().find(twin)?))
+            })
+            .unwrap();
+
+        let mut filter = CuckooFilter::new(16, 2, 20, 1).unwrap();
+        filter.insert(first).unwrap();
+        assert_eq!((filter.count(first), filter.count(second)), (1, 1));
+        filter.insert(second).unwrap();
+        assert_eq!((filter.count(first), filter.count(second)), (2, 2));
+        assert_eq!(filter.num_items(), 2);
+    }
+
+    #[test]
+    fn count_visits_both_buckets_even_when_they_are_the_same() {
+        // With two buckets an odd fingerprint has both as candidates, while
+        // both candidates of an even fingerprint are the bucket of `h1`. That
+        // bucket is counted twice, as RedisBloom counts it.
+        for (odd_fingerprint, expected) in [(true, 1), (false, 2)] {
+            let item = items(1000)
+                .into_iter()
+                .find(|item| (Lookup::new(item).fingerprint % 2 == 1) == odd_fingerprint)
+                .unwrap();
+            let mut filter = CuckooFilter::new(4, 2, 20, 1).unwrap();
+            filter.insert(&item).unwrap();
+            assert_eq!(filter.num_items(), 1);
+            assert_eq!(filter.count(&item), expected, "{odd_fingerprint}");
+        }
     }
 
     /// Fingerprints in the newest sub-filter that an older one has room for.

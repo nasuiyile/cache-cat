@@ -1014,3 +1014,267 @@ fn cf_exists_never_observes_a_delete_or_compaction_in_progress() {
     assert_eq!(stored.num_items(), 750);
     assert!(stored.filter_count() < sub_filters);
 }
+
+/// The number in an integer reply.
+fn integer(reply: Value) -> u64 {
+    let reply = text(reply);
+    let digits = reply
+        .strip_prefix(':')
+        .and_then(|rest| rest.strip_suffix("\r\n"));
+    digits
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or_else(|| panic!("not an integer reply: {reply:?}"))
+}
+
+#[test]
+fn cf_count_reports_the_copies_of_an_item_and_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    // A missing key answers like an empty filter and is not created. The reply
+    // is an integer in RESP3 as well.
+    let missing = run(&cache, &["CF.COUNT", "cf", "a"]);
+    assert_eq!(missing.encode_proto(2), b":0\r\n");
+    assert_eq!(missing.encode_proto(3), b":0\r\n");
+    assert_eq!(filter(&cache, "cf"), None);
+
+    for item in ["a", "a", "a", "b"] {
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", item])), ":1\r\n");
+    }
+    assert_eq!(text(run(&cache, &["PEXPIRE", "cf", "100000"])), ":1\r\n");
+    let stored = filter(&cache, "cf").unwrap();
+
+    let copies = run(&cache, &["CF.COUNT", "cf", "a"]);
+    assert_eq!(copies.encode_proto(2), b":3\r\n");
+    assert_eq!(copies.encode_proto(3), b":3\r\n");
+    assert_eq!(text(run(&cache, &["CF.COUNT", "cf", "b"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["CF.COUNT", "cf", "c"])), ":0\r\n");
+    // Counting changes neither a slot nor the TTL.
+    assert_eq!(filter(&cache, "cf").unwrap(), stored);
+
+    // The filter is gone for a read whose clock has reached the expiration.
+    let expire_at = stored.0.unwrap();
+    let count = ["CF.COUNT", "cf", "a"];
+    assert_eq!(read_at(&cache, &count, expire_at - 1), ":3\r\n");
+    assert_eq!(read_at(&cache, &count, expire_at), ":0\r\n");
+
+    assert_eq!(text(run(&cache, &["CF.DEL", "cf", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["CF.COUNT", "cf", "a"])), ":2\r\n");
+}
+
+#[test]
+fn cf_count_checks_arity_and_reads_other_types_as_empty() {
+    let cache = MyCache::new(2).unwrap();
+    for args in [&["CF.COUNT", "cf"][..], &["CF.COUNT", "cf", "a", "b"]] {
+        assert_eq!(
+            text(run(&cache, args)),
+            "-ERR wrong number of arguments for 'cf.count' command\r\n",
+            "{args:?}"
+        );
+    }
+
+    // RedisBloom does not reply WRONGTYPE to a lookup.
+    assert_eq!(text(run(&cache, &["SET", "text", "a"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["BF.ADD", "bloom", "a"])), ":1\r\n");
+    for key in ["text", "bloom"] {
+        let reply = run(&cache, &["CF.COUNT", key, "a"]);
+        assert_eq!(reply.encode_proto(2), b":0\r\n", "{key}");
+        assert_eq!(reply.encode_proto(3), b":0\r\n", "{key}");
+    }
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$1\r\na\r\n");
+    assert_eq!(text(run(&cache, &["BF.EXISTS", "bloom", "a"])), ":1\r\n");
+}
+
+#[test]
+fn cf_count_adds_up_every_sub_filter() {
+    let cache = MyCache::new(2).unwrap();
+    // Four copies per sub-filter, so the count has to cross all 32 of them.
+    for copies in 1..=125 {
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", "dup"])), ":1\r\n");
+        assert_eq!(integer(run(&cache, &["CF.COUNT", "cf", "dup"])), copies);
+    }
+    assert_eq!(filter(&cache, "cf").unwrap().1.filter_count(), 32);
+    assert_eq!(integer(run(&cache, &["CF.COUNT", "cf", "other"])), 0);
+
+    // Deletions and the compaction they start keep the count exact.
+    for copies in (0..125).rev() {
+        assert_eq!(text(run(&cache, &["CF.DEL", "cf", "dup"])), ":1\r\n");
+        assert_eq!(integer(run(&cache, &["CF.COUNT", "cf", "dup"])), copies);
+    }
+    assert_eq!(filter(&cache, "cf").unwrap().1.filter_count(), 1);
+}
+
+#[test]
+fn cf_count_inside_exec_and_lua_sees_the_writes_before_it() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["CF.COUNT", "cf", "a"],
+        &["CF.ADD", "cf", "a"],
+        &["CF.ADD", "cf", "a"],
+        &["CF.COUNT", "cf", "a"],
+        &["CF.DEL", "cf", "a"],
+        &["CF.COUNT", "cf", "a"],
+        &["CF.COUNT", "text", "a"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    assert_eq!(
+        reply.encode_proto(2),
+        b"*7\r\n:0\r\n:1\r\n:1\r\n:2\r\n:1\r\n:1\r\n:0\r\n"
+    );
+    assert_eq!(
+        reply.encode_proto(3),
+        b"*7\r\n:0\r\n#t\r\n#t\r\n:2\r\n#t\r\n:1\r\n:0\r\n"
+    );
+
+    // The count decides how often the script writes.
+    let fill = eval(
+        "while redis.call('CF.COUNT', KEYS[1], ARGV[1]) < tonumber(ARGV[2]) do \
+           redis.call('CF.ADD', KEYS[1], ARGV[1]) \
+         end \
+         return redis.call('CF.COUNT', KEYS[1], ARGV[1])",
+        &["cf"],
+        &["a", "7"],
+    );
+    assert_eq!(text(apply(&cache, fill, 20, None)), ":7\r\n");
+    assert_eq!(filter(&cache, "cf").unwrap().1.num_items(), 7);
+}
+
+#[tokio::test]
+async fn cf_count_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
+    // Stores an item until the filter reports two copies of it. The count
+    // includes other items with the same fingerprint and bucket, so it decides
+    // which commands write and has to be the same on every replica.
+    const TOP_UP: &str = "local copies = redis.call('CF.COUNT', KEYS[1], ARGV[1]) \
+                          if copies < 2 then redis.call('CF.ADD', KEYS[1], ARGV[1]) end \
+                          return copies";
+    // One replica applies the log normally; the other is in the snapshot
+    // `Start` phase, where each CF.ADD publishes a changed copy of the filter
+    // that the next count has to read.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let full = dump(&snapshotting).await;
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut written = 0;
+    let mut shared = 0;
+    let mut clock = 0;
+    for step in 0..3000 {
+        // Every item comes three times; its third round must find two copies.
+        let item = format!("item:{}", step % 1000);
+        clock += 1;
+        let expected = integer(apply(&plain, eval(TOP_UP, &["cf"], &[&item]), clock, None));
+        let recorded = queue.len();
+        let copies = integer(apply(
+            &snapshotting,
+            eval(TOP_UP, &["cf"], &[&item]),
+            clock,
+            Some((&mut queue, &mut revision)),
+        ));
+        assert_eq!(copies, expected, "{item}");
+        // The count is not recorded; the CF.ADD it allowed is.
+        let wrote = usize::from(copies < 2);
+        assert_eq!(queue.len(), recorded + wrote, "{item}");
+        assert!(step < 2000 || wrote == 0, "{item}");
+        written += wrote;
+        shared += usize::from(copies > step / 1000);
+    }
+    // Some items found copies that other items had stored and wrote less.
+    assert!(shared > 0 && written < 2000, "{shared} {written}");
+    let expected = filter(&plain, "cf").unwrap();
+    assert_eq!(expected.1.num_items(), written as u64);
+    assert!(expected.1.filter_count() > 1);
+    assert_eq!(filter(&snapshotting, "cf").unwrap(), expected);
+    assert!(
+        queue
+            .iter()
+            .all(|delta| matches!(delta.request, BaseOperation::CfAdd(_)))
+    );
+
+    // Counts alone take no record and no revision, and create no key.
+    let before = (queue.len(), revision);
+    let counts = exec(&[&["CF.COUNT", "cf", "item:1"], &["CF.COUNT", "none", "a"]]);
+    let reply = apply(
+        &snapshotting,
+        counts,
+        clock + 1,
+        Some((&mut queue, &mut revision)),
+    );
+    assert_eq!(reply.encode_proto(2), b"*2\r\n:2\r\n:0\r\n");
+    assert_eq!((queue.len(), revision), before);
+    assert_eq!(filter(&snapshotting, "none"), None);
+
+    // The snapshot taken before these writes plus the records gives the live
+    // filter, so replay does not need the counts.
+    let restored = restore(&full, &queue, clock).await;
+    assert_eq!(filter(&restored, "cf").unwrap(), expected);
+}
+
+#[test]
+fn cf_count_never_observes_a_write_in_progress() {
+    // An insert takes a fingerprint out of its slot before it puts it into the
+    // other bucket, and compaction copies one to an older sub-filter before it
+    // clears the slot it came from. A count taken in between would be one too
+    // low or one too high. Seen from a lease read, the count of an item that
+    // is never deleted therefore only rises while other items are added and
+    // only falls, never below one, while they are deleted.
+    let cache = MyCache::new(2).unwrap();
+    for item in 0..800 {
+        let item = format!("keep:{item}");
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", &item])), ":1\r\n");
+    }
+    let counts = (0..800)
+        .map(|item| command(&["CF.COUNT", "cf", &format!("keep:{item}")]))
+        .collect::<Vec<_>>();
+    let writes = |name: &str| {
+        (0..4000)
+            .map(|item| command(&[name, "cf", &format!("other:{item}")]))
+            .collect::<Vec<_>>()
+    };
+
+    let observe = |rising: bool, operations: Vec<Operation>, clock: u64| {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut seen = vec![if rising { 1 } else { u64::MAX }; counts.len()];
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        for (count, seen) in counts.iter().zip(&mut seen) {
+                            let Operation::Read(read) = count.clone() else {
+                                unreachable!()
+                            };
+                            let now = integer(read_request(&cache, read, 0, 1_000));
+                            let in_order = if rising { now >= *seen } else { now <= *seen };
+                            assert!(now >= 1 && in_order, "{seen} then {now}");
+                            *seen = now;
+                        }
+                        if finished {
+                            break;
+                        }
+                    }
+                });
+            }
+
+            // The second half runs in the snapshot `Start` phase, where a write
+            // changes a copy and then publishes it.
+            let mut queue = Vec::new();
+            let mut revision = 0;
+            for (step, operation) in operations.into_iter().enumerate() {
+                let snapshot = (step >= 2000).then_some((&mut queue, &mut revision));
+                let reply = apply(&cache, operation, clock + step as u64, snapshot);
+                assert_eq!(text(reply), ":1\r\n", "{step}");
+            }
+            done.store(true, Ordering::Release);
+        });
+    };
+
+    observe(true, writes("CF.ADD"), 2_000);
+    let grown = filter(&cache, "cf").unwrap().1;
+    assert_eq!(grown.num_items(), 4800);
+    assert!(grown.filter_count() > 2);
+
+    observe(false, writes("CF.DEL"), 10_000);
+    let (_, shrunk) = filter(&cache, "cf").unwrap();
+    assert_eq!(shrunk.num_items(), 800);
+    assert!(shrunk.filter_count() < grown.filter_count());
+}

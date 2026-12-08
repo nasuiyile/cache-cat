@@ -6,6 +6,7 @@ use crate::protocol::bf::bf_scandump::BfScanDumpParams;
 use crate::protocol::bitmap::bitcount::BitCountParams;
 use crate::protocol::bitmap::bitpos::BitPosParams;
 use crate::protocol::bitmap::getbit::GetBitParams;
+use crate::protocol::cf::cf_count::CfCountParams;
 use crate::protocol::cf::cf_exists::CfExistsParams;
 use crate::protocol::connection::echo::EchoParams;
 use crate::protocol::connection::ping::PingParam;
@@ -132,4 +133,5 @@ pub enum ReadOperation {
     JsonObjKeys(JsonObjKeysParams),
     JsonMGet(JsonMGetParams),
     CfExists(CfExistsParams),
+    CfCount(CfCountParams),
 }

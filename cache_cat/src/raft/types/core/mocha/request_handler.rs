@@ -117,6 +117,7 @@ fn read_request_inner<const REPLICATED: bool>(
         ReadOperation::BfCard(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::BfScanDump(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::CfExists(param) => my_cache.execute_read(param, db_number, read_clock),
+        ReadOperation::CfCount(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::Ping(param) => param.execute(),
         ReadOperation::Echo(param) => param.execute(),
         ReadOperation::GeoHash(param) => my_cache.execute_read(param, db_number, read_clock),
