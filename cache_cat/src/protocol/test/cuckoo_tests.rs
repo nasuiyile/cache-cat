@@ -1278,3 +1278,478 @@ fn cf_count_never_observes_a_write_in_progress() {
     assert_eq!(shrunk.num_items(), 800);
     assert!(shrunk.filter_count() < grown.filter_count());
 }
+
+const ITEM_EXISTS: &str = "-ERR item exists\r\n";
+const FILTER_FULL: &str = "-Filter is full\r\n";
+
+/// Creates the filter on first use and then stores the item. The reservation
+/// decides the layout every later write works on.
+const RESERVE_ONCE: &str = "if redis.call('EXISTS', KEYS[1]) == 0 then \
+                              redis.call('CF.RESERVE', KEYS[1], ARGV[1], 'EXPANSION', ARGV[2]) \
+                            end \
+                            return redis.call('CF.ADD', KEYS[1], ARGV[3])";
+
+/// The filter the engine builds from the same parameters and inserts. An
+/// insert the engine refuses changes nothing.
+fn built(
+    (capacity, bucket_size, max_iterations, expansion): (u64, u8, u16, u16),
+    items: &[&str],
+) -> CuckooFilter {
+    let mut filter = CuckooFilter::new(capacity, bucket_size, max_iterations, expansion).unwrap();
+    for item in items {
+        let _ = filter.insert(item.as_bytes());
+    }
+    filter
+}
+
+#[test]
+fn cf_reserve_creates_an_empty_filter_with_the_requested_layout() {
+    let cache = MyCache::new(2).unwrap();
+    let reserved = run(&cache, &["CF.RESERVE", "cf", "1000"]);
+    assert_eq!(reserved.encode_proto(2), b"+OK\r\n");
+    assert_eq!(reserved.encode_proto(3), b"+OK\r\n");
+    assert_eq!(text(run(&cache, &["TYPE", "cf"])), "+MBbloomCF\r\n");
+
+    // No TTL, and the default bucket size, eviction limit and expansion. 1000
+    // slots round up to the 512 buckets CF.ADD starts a filter with.
+    let (ttl, stored) = filter(&cache, "cf").unwrap();
+    assert_eq!(ttl, None);
+    assert_eq!(stored, built((1000, 2, 20, 1), &[]));
+    assert_eq!(stored, CuckooFilter::redis_default().unwrap());
+
+    // Options in any order and case; EXPANSION 3 rounds up to 4.
+    let args = [
+        "cf.reserve",
+        "custom",
+        "1000",
+        "expansion",
+        "3",
+        "BucketSize",
+        "3",
+        "MAXITERATIONS",
+        "7",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    let (_, custom) = filter(&cache, "custom").unwrap();
+    assert_eq!(custom, built((1000, 3, 7, 3), &[]));
+    assert_eq!(custom, built((1000, 3, 7, 4), &[]));
+    assert_ne!(custom, stored);
+
+    // The smallest and the most finely divided filters RedisBloom accepts.
+    let args = [
+        "CF.RESERVE",
+        "tiny",
+        "2",
+        "BUCKETSIZE",
+        "1",
+        "EXPANSION",
+        "0",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(filter(&cache, "tiny").unwrap().1, built((2, 1, 20, 0), &[]));
+    let args = ["CF.RESERVE", "wide", "510", "BUCKETSIZE", "255"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(
+        filter(&cache, "wide").unwrap().1,
+        built((510, 255, 20, 1), &[])
+    );
+
+    // A reserved filter is empty but present: CF.DEL misses instead of
+    // reporting a missing key, and the other commands work on it.
+    assert_eq!(text(run(&cache, &["CF.EXISTS", "custom", "a"])), ":0\r\n");
+    assert_eq!(text(run(&cache, &["CF.COUNT", "custom", "a"])), ":0\r\n");
+    assert_eq!(text(run(&cache, &["CF.DEL", "custom", "a"])), ":0\r\n");
+    assert_eq!(text(run(&cache, &["CF.ADD", "custom", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["CF.EXISTS", "custom", "a"])), ":1\r\n");
+    assert_eq!(
+        filter(&cache, "custom").unwrap().1,
+        built((1000, 3, 7, 3), &["a"])
+    );
+}
+
+#[test]
+fn cf_reserve_refuses_a_key_that_holds_a_value() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["BF.ADD", "bloom", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["CF.ADD", "added", "a"])), ":1\r\n");
+    let args = ["CF.RESERVE", "cf", "64", "BUCKETSIZE", "4"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["CF.ADD", "cf", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["PEXPIRE", "cf", "100000"])), ":1\r\n");
+    let before = ["cf", "added"].map(|key| filter(&cache, key));
+    assert!(before[0].as_ref().unwrap().0.is_some());
+
+    // A cuckoo filter is never replaced or resized, however it was created.
+    for args in [
+        &["CF.RESERVE", "cf", "64", "BUCKETSIZE", "4"][..],
+        &["CF.RESERVE", "cf", "100000"],
+        &["CF.RESERVE", "added", "64"],
+    ] {
+        assert_eq!(text(run(&cache, args)), ITEM_EXISTS, "{args:?}");
+    }
+    for key in ["text", "bloom"] {
+        assert_eq!(
+            text(run(&cache, &["CF.RESERVE", key, "64"])),
+            WRONG_TYPE,
+            "{key}"
+        );
+    }
+    assert_eq!(["cf", "added"].map(|key| filter(&cache, key)), before);
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+    assert_eq!(text(run(&cache, &["BF.EXISTS", "bloom", "a"])), ":1\r\n");
+
+    // The arguments are checked before the key is looked at.
+    for key in ["cf", "text", "none"] {
+        assert_eq!(
+            text(run(&cache, &["CF.RESERVE", key, "many"])),
+            "-Bad capacity\r\n",
+            "{key}"
+        );
+        assert_eq!(
+            text(run(&cache, &["CF.RESERVE", key, "64", "BUCKETSIZE"])),
+            "-ERR wrong number of arguments for 'cf.reserve' command\r\n",
+            "{key}"
+        );
+        assert_eq!(
+            text(run(&cache, &["CF.RESERVE", key, "3"])),
+            "-Capacity must be in the range [2 * BUCKETSIZE, 1073741824]\r\n",
+            "{key}"
+        );
+    }
+    assert_eq!(filter(&cache, "none"), None);
+
+    // Once the key is deleted or has expired, it can be reserved again, with
+    // another layout and without the old TTL.
+    assert_eq!(text(run(&cache, &["DEL", "added"])), ":1\r\n");
+    let args = ["CF.RESERVE", "added", "8", "EXPANSION", "0"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(
+        filter(&cache, "added"),
+        Some((None, built((8, 2, 20, 0), &[])))
+    );
+
+    let expiry = before[0].as_ref().unwrap().0.unwrap();
+    let reserve = || command(&["CF.RESERVE", "cf", "8", "MAXITERATIONS", "3"]);
+    assert_eq!(
+        text(apply(&cache, reserve(), expiry - 1, None)),
+        ITEM_EXISTS
+    );
+    assert_eq!(text(apply(&cache, reserve(), expiry, None)), "+OK\r\n");
+    assert_eq!(filter(&cache, "cf"), Some((None, built((8, 2, 3, 1), &[]))));
+}
+
+#[test]
+fn cf_reserve_parameters_decide_how_the_filter_fills_and_grows() {
+    let cache = MyCache::new(2).unwrap();
+    // EXPANSION 0 fixes the filter at its eight slots.
+    let args = ["CF.RESERVE", "fixed", "8", "EXPANSION", "0"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    let mut model = built((8, 2, 20, 0), &[]);
+    let mut refused = 0;
+    for item in 0..40 {
+        let item = format!("item:{item}");
+        let expected = match model.insert(item.as_bytes()) {
+            Ok(()) => ":1\r\n",
+            Err(_) => {
+                refused += 1;
+                FILTER_FULL
+            }
+        };
+        assert_eq!(
+            text(run(&cache, &["CF.ADD", "fixed", &item])),
+            expected,
+            "{item}"
+        );
+    }
+    assert!(refused >= 32, "{refused}");
+    assert_eq!(filter(&cache, "fixed").unwrap().1, model);
+    assert_eq!(model.filter_count(), 1);
+
+    // The same capacity with EXPANSION 2 doubles every new sub-filter: the
+    // seventh holds 8 * 2^6 slots.
+    let args = ["CF.RESERVE", "grow", "8", "EXPANSION", "2"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    let mut model = built((8, 2, 20, 2), &[]);
+    for item in 0..400 {
+        let item = format!("item:{item}");
+        model.insert(item.as_bytes()).unwrap();
+        assert_eq!(
+            text(run(&cache, &["CF.ADD", "grow", &item])),
+            ":1\r\n",
+            "{item}"
+        );
+    }
+    let (_, grown) = filter(&cache, "grow").unwrap();
+    assert_eq!(grown, model);
+    assert!((6..=8).contains(&grown.filter_count()), "{grown:?}");
+    assert!(grown.estimated_heap_usage() >= 8 * ((1 << grown.filter_count()) - 1));
+
+    // The limit on the number of sub-filters is not a parameter: a reserved
+    // filter stops at 32 like any other.
+    let args = ["CF.RESERVE", "chain", "4", "MAXITERATIONS", "1"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    let mut replies = (0..200).map(|_| text(run(&cache, &["CF.ADD", "chain", "dup"])));
+    assert!(replies.any(|reply| reply == MAX_EXPANSIONS));
+    assert_eq!(filter(&cache, "chain").unwrap().1.filter_count(), 32);
+}
+
+#[test]
+fn cf_reserve_runs_inside_exec_and_lua() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["CF.RESERVE", "cf", "64", "BUCKETSIZE", "4"],
+        &["CF.RESERVE", "cf", "64", "BUCKETSIZE", "4"],
+        &["CF.ADD", "cf", "a"],
+        &["CF.COUNT", "cf", "a"],
+        &["CF.RESERVE", "text", "64"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    assert_eq!(
+        String::from_utf8(reply.encode_proto(2)).unwrap(),
+        format!("*5\r\n+OK\r\n{ITEM_EXISTS}:1\r\n:1\r\n{WRONG_TYPE}")
+    );
+    assert_eq!(
+        String::from_utf8(reply.encode_proto(3)).unwrap(),
+        format!("*5\r\n+OK\r\n{ITEM_EXISTS}#t\r\n:1\r\n{WRONG_TYPE}")
+    );
+    assert_eq!(
+        filter(&cache, "cf").unwrap().1,
+        built((64, 4, 20, 1), &["a"])
+    );
+
+    // A script passes numbers as they are and gets the status reply back.
+    let script = eval(
+        "return redis.call('CF.RESERVE', KEYS[1], 64, 'EXPANSION', 2)",
+        &["lua"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, script, 20, None)), "+OK\r\n");
+    assert_eq!(filter(&cache, "lua").unwrap().1, built((64, 2, 20, 2), &[]));
+    let again = eval(
+        "return redis.pcall('CF.RESERVE', KEYS[1], 64)",
+        &["lua"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, again, 30, None)), ITEM_EXISTS);
+    let invalid = eval(
+        "return redis.pcall('CF.RESERVE', KEYS[1], 64, 'BUCKETSIZE', 0)",
+        &["other"],
+        &[],
+    );
+    assert_eq!(
+        text(apply(&cache, invalid, 40, None)),
+        "-BUCKETSIZE: value must be in the range [1, 255]\r\n"
+    );
+    assert_eq!(filter(&cache, "other"), None);
+
+    // Only the first call reserves; the layout it chose stays.
+    for (clock, capacity, item) in [(50, "16", "a"), (60, "4096", "b")] {
+        let script = eval(RESERVE_ONCE, &["once"], &[capacity, "0", item]);
+        assert_eq!(text(apply(&cache, script, clock, None)), ":1\r\n");
+    }
+    assert_eq!(
+        filter(&cache, "once").unwrap().1,
+        built((16, 2, 20, 0), &["a", "b"])
+    );
+}
+
+#[test]
+fn cf_reserve_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
+    // One replica applies the log normally; the other is in the snapshot
+    // `Start` phase, where a write is recorded only if it changed something.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+
+    let mut operations: Vec<(Operation, &str)> = vec![
+        (command(&["SET", "text", "value"]), "+OK\r\n"),
+        (command(&["CF.RESERVE", "text", "64"]), WRONG_TYPE),
+        (
+            command(&[
+                "CF.RESERVE",
+                "grow",
+                "64",
+                "BUCKETSIZE",
+                "4",
+                "EXPANSION",
+                "2",
+            ]),
+            "+OK\r\n",
+        ),
+        (command(&["CF.RESERVE", "grow", "1000"]), ITEM_EXISTS),
+        (
+            command(&["CF.RESERVE", "fixed", "16", "EXPANSION", "0"]),
+            "+OK\r\n",
+        ),
+        (
+            command(&["CF.RESERVE", "fixed", "16", "EXPANSION", "0"]),
+            ITEM_EXISTS,
+        ),
+    ];
+    for item in 0..300 {
+        let item = format!("item:{item}");
+        operations.push((eval(RESERVE_ONCE, &["once"], &["8", "2", &item]), ":1\r\n"));
+    }
+    operations.extend([
+        (command(&["DEL", "fixed"]), ":1\r\n"),
+        (
+            command(&["CF.RESERVE", "fixed", "32", "MAXITERATIONS", "2"]),
+            "+OK\r\n",
+        ),
+        (
+            command(&["CF.RESERVE", "fixed", "32", "MAXITERATIONS", "2"]),
+            ITEM_EXISTS,
+        ),
+    ]);
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 0;
+    for (operation, expected) in operations {
+        clock += 1;
+        assert_eq!(
+            text(apply(&plain, operation.clone(), clock, None)),
+            expected
+        );
+        let before = (queue.len(), revision);
+        let reply = text(apply(
+            &snapshotting,
+            operation,
+            clock,
+            Some((&mut queue, &mut revision)),
+        ));
+        assert_eq!(reply, expected);
+        // A refused reservation leaves no record and takes no revision.
+        let refused = reply.starts_with('-');
+        assert_eq!((queue.len(), revision) == before, refused, "{reply}");
+    }
+    // Each reservation is recorded as itself: the three sent directly and the
+    // one the script made on its first run.
+    let recorded = queue
+        .iter()
+        .filter(|delta| matches!(delta.request, BaseOperation::CfReserve(_)))
+        .count();
+    assert_eq!(recorded, 4);
+
+    // The same items go into both replicas after the reservations.
+    for item in 0..600 {
+        let item = format!("item:{item}");
+        for key in ["grow", "fixed"] {
+            clock += 1;
+            let args = ["CF.ADD", key, &item];
+            let expected = text(apply(&plain, command(&args), clock, None));
+            let reply = text(apply(
+                &snapshotting,
+                command(&args),
+                clock,
+                Some((&mut queue, &mut revision)),
+            ));
+            assert_eq!(reply, expected, "{args:?}");
+        }
+    }
+    for key in ["grow", "fixed", "once"] {
+        let expected = filter(&plain, key).unwrap();
+        assert_eq!(filter(&snapshotting, key).unwrap(), expected, "{key}");
+        assert!(expected.1.filter_count() > 1, "{key}");
+    }
+    assert_eq!(filter(&plain, "once").unwrap().1.num_items(), 300);
+}
+
+#[tokio::test]
+async fn cf_reserve_snapshot_cas_replays_every_scan_cut() {
+    let cache = MyCache::new(2).unwrap();
+    let mut clock = 0;
+    let mut tick = || {
+        clock += 1;
+        clock
+    };
+    // Before the scan: a filter that stays, one that is deleted during the
+    // scan, and one that expires during it.
+    for (key, capacity) in [("old", "64"), ("gone", "128"), ("brief", "256")] {
+        let reserve = command(&["CF.RESERVE", key, capacity, "EXPANSION", "2"]);
+        assert_eq!(text(apply(&cache, reserve, tick(), None)), "+OK\r\n");
+        for item in 0..100 {
+            let args = ["CF.ADD", key, &format!("old:{item}")];
+            assert_eq!(text(apply(&cache, command(&args), tick(), None)), ":1\r\n");
+        }
+    }
+    let expire = command(&["PEXPIRE", "brief", "20"]);
+    assert_eq!(text(apply(&cache, expire, tick(), None)), ":1\r\n");
+
+    let script = |item: &str| eval(RESERVE_ONCE, &["once"], &["16", "4", item]);
+    let operations = [
+        (
+            command(&["CF.RESERVE", "fresh", "64", "BUCKETSIZE", "4"]),
+            true,
+        ),
+        (command(&["CF.ADD", "fresh", "a"]), true),
+        (command(&["CF.RESERVE", "fresh", "8"]), false),
+        (command(&["CF.RESERVE", "old", "8"]), false),
+        (command(&["DEL", "fresh"]), true),
+        (
+            command(&["CF.RESERVE", "fresh", "8", "EXPANSION", "0"]),
+            true,
+        ),
+        (command(&["CF.ADD", "fresh", "b"]), true),
+        (command(&["DEL", "gone"]), true),
+        (
+            command(&["CF.RESERVE", "gone", "32", "MAXITERATIONS", "3"]),
+            true,
+        ),
+        (command(&["CF.ADD", "gone", "c"]), true),
+        (
+            exec(&[
+                &["CF.RESERVE", "batch", "16", "EXPANSION", "8"],
+                &["CF.ADD", "batch", "d"],
+                &["CF.RESERVE", "batch", "16"],
+                &["CF.ADD", "old", "d"],
+            ]),
+            true,
+        ),
+        (script("e"), true),
+        (script("f"), true),
+        (command(&["CF.ADD", "old", "last"]), true),
+    ];
+
+    let mut cuts = vec![dump(&cache).await];
+    let mut queue = Vec::new();
+    let mut revision = 7;
+    for (operation, changes) in operations {
+        let before = (queue.len(), revision);
+        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
+        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
+        cuts.push(dump(&cache).await);
+    }
+    // `brief` has expired by now; reserving it again is a creation.
+    while tick() < 400 {}
+    let reserve = command(&["CF.RESERVE", "brief", "8", "BUCKETSIZE", "1"]);
+    let reply = apply(&cache, reserve, tick(), Some((&mut queue, &mut revision)));
+    assert_eq!(text(reply), "+OK\r\n");
+    cuts.push(dump(&cache).await);
+
+    let recorded = queue
+        .iter()
+        .filter(|delta| matches!(delta.request, BaseOperation::CfReserve(_)))
+        .count();
+    assert_eq!(recorded, 6);
+
+    let keys = ["old", "gone", "brief", "fresh", "batch", "once", "absent"];
+    let expected = keys.map(|key| filter(&cache, key));
+    assert_eq!(expected[0].as_ref().unwrap().1.num_items(), 102);
+    assert_eq!(expected[1], Some((None, built((32, 2, 3, 1), &["c"]))));
+    assert_eq!(expected[2], Some((None, built((8, 1, 20, 1), &[]))));
+    assert_eq!(expected[3], Some((None, built((8, 2, 20, 0), &["b"]))));
+    assert_eq!(expected[4], Some((None, built((16, 2, 20, 8), &["d"]))));
+    assert_eq!(
+        expected[5],
+        Some((None, built((16, 2, 20, 4), &["e", "f"])))
+    );
+    assert_eq!(expected[6], None);
+    for (cut, full) in cuts.iter().enumerate() {
+        let restored = restore(full, &queue, cache.get_write_clock()).await;
+        let actual = keys.map(|key| filter(&restored, key));
+        assert_eq!(actual, expected, "scan after operation {cut}");
+    }
+}

@@ -20,6 +20,7 @@ use crate::protocol::cf::cf_add::CfAddCommand;
 use crate::protocol::cf::cf_count::CfCountCommand;
 use crate::protocol::cf::cf_del::CfDelCommand;
 use crate::protocol::cf::cf_exists::CfExistsCommand;
+use crate::protocol::cf::cf_reserve::CfReserveCommand;
 use crate::protocol::connection::auth::AuthCommand;
 use crate::protocol::connection::client::core::ClientCommand;
 use crate::protocol::connection::echo::EchoCommand;
@@ -508,6 +509,7 @@ impl CommandFactory {
         factory.register("CF.EXISTS", CfExistsCommand);
         factory.register("CF.DEL", CfDelCommand);
         factory.register("CF.COUNT", CfCountCommand);
+        factory.register("CF.RESERVE", CfReserveCommand);
         // Stream
         factory.register("XADD", XAddCommand);
         factory.register("XREAD", XReadCommand);

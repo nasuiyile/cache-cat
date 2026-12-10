@@ -233,6 +233,7 @@ impl fmt::Display for Request {
                 BaseOperation::GeoAdd(req) => write!(f, "GeoAdd: {}", req),
                 BaseOperation::CfAdd(req) => write!(f, "CfAdd: {}", req),
                 BaseOperation::CfDel(req) => write!(f, "CfDel: {}", req),
+                BaseOperation::CfReserve(req) => write!(f, "CfReserve: {}", req),
             },
             Operation::Redis(op) => match op {
                 RedisOperation::RedisSet(req) => write!(f, "RedisSet: {}", req),

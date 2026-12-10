@@ -228,6 +228,7 @@ fn base_request_inner(
         BaseOperation::GeoAdd(param) => my_cache.execute_compute(param, update),
         BaseOperation::CfAdd(param) => my_cache.execute_compute(param, update),
         BaseOperation::CfDel(param) => my_cache.execute_compute(param, update),
+        BaseOperation::CfReserve(param) => my_cache.execute_compute(param, update),
     }
 }
 

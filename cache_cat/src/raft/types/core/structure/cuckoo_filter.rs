@@ -20,6 +20,14 @@ pub const CUCKOO_DEFAULT_BUCKET_SIZE: u8 = 2;
 pub const CUCKOO_DEFAULT_MAX_ITERATIONS: u16 = 20;
 pub const CUCKOO_DEFAULT_EXPANSION: u16 = 1;
 
+/// The largest capacity and expansion factor a command may ask for. RedisBloom
+/// takes them from the limits of the same configuration options; they are
+/// constants here for the same reason. Bucket size and eviction limit may be
+/// any nonzero value of their types. A capacity within the limit keeps the
+/// first sub-filter below `SUB_FILTER_MAX_BYTES`.
+pub const CUCKOO_MAX_CAPACITY: u64 = 1 << 30;
+pub const CUCKOO_MAX_EXPANSION: u16 = 32768;
+
 /// `cf-max-expansions`: insert commands refuse a filter that already has this
 /// many sub-filters.
 pub const CUCKOO_MAX_EXPANSIONS: usize = 32;
@@ -519,6 +527,19 @@ mod tests {
             CuckooFilter::new(4, 2, 20, 32769),
             Err(CuckooError::Invalid)
         );
+    }
+
+    #[test]
+    fn largest_capacity_stays_within_the_sub_filter_limit() {
+        // Rounding the bucket count up at most doubles the requested slots, so
+        // no accepted capacity can make creation fail with `TooLarge`.
+        for bucket_size in 1..=u64::from(u8::MAX) {
+            let buckets = next_power_of_two(CUCKOO_MAX_CAPACITY / bucket_size);
+            let bytes = buckets * bucket_size;
+            assert!(bytes < 2 * CUCKOO_MAX_CAPACITY, "{bucket_size}");
+            assert!(bytes <= SUB_FILTER_MAX_BYTES, "{bucket_size}");
+        }
+        assert_eq!(next_power_of_two(u64::from(CUCKOO_MAX_EXPANSION)), 32768);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::protocol::bf::bf_reserve::BfReserveReq;
 use crate::protocol::bitmap::bitfield::BitFieldReq;
 use crate::protocol::cf::cf_add::CfAddReq;
 use crate::protocol::cf::cf_del::CfDelReq;
+use crate::protocol::cf::cf_reserve::CfReserveReq;
 use crate::protocol::bitmap::setbit::SetBitReq;
 use crate::protocol::geo::geoadd::GeoAddReq;
 use crate::protocol::hash::hdel::HDelReq;
@@ -125,6 +126,7 @@ pub enum BaseOperation {
     // cf
     CfAdd(CfAddReq),
     CfDel(CfDelReq),
+    CfReserve(CfReserveReq),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

@@ -11,6 +11,7 @@ pub mod cf_add;
 pub mod cf_count;
 pub mod cf_del;
 pub mod cf_exists;
+pub mod cf_reserve;
 mod error;
 
 /// The cuckoo filter stored at a key, for the commands that RedisBloom lets
