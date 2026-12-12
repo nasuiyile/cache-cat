@@ -6,6 +6,7 @@
 use crate::raft::types::core::mocha::bloom_filter::BloomObject;
 use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
 use crate::raft::types::core::structure::sorted_set::SortedSet;
+use crate::raft::types::core::structure::tdigest::TDigest;
 use crate::raft::types::core::structure::scan_map::ScanMap as HashMap;
 use crate::raft::types::core::structure::scan_set::ScanSet;
 use crate::raft::types::core::value_object::HashValue;
@@ -116,6 +117,10 @@ pub fn estimate_bloom_usage(value: &Arc<Mutex<BloomObject>>) -> usize {
 pub fn estimate_cuckoo_usage(value: &Arc<RwLock<CuckooFilter>>) -> usize {
     estimate_arc_allocation::<RwLock<CuckooFilter>>()
         .saturating_add(value.read().estimated_heap_usage())
+}
+
+pub fn estimate_tdigest_usage(value: &Arc<RwLock<TDigest>>) -> usize {
+    estimate_arc_allocation::<RwLock<TDigest>>().saturating_add(value.read().estimated_heap_usage())
 }
 
 #[cfg(test)]

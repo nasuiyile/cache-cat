@@ -8,6 +8,7 @@ use crate::protocol::bitmap::bitpos::BitPosParams;
 use crate::protocol::bitmap::getbit::GetBitParams;
 use crate::protocol::cf::cf_count::CfCountParams;
 use crate::protocol::cf::cf_exists::CfExistsParams;
+use crate::protocol::cf::cf_info::CfInfoParams;
 use crate::protocol::connection::echo::EchoParams;
 use crate::protocol::connection::ping::PingParam;
 use crate::protocol::geo::geodist::GeoDistParams;
@@ -134,4 +135,5 @@ pub enum ReadOperation {
     JsonMGet(JsonMGetParams),
     CfExists(CfExistsParams),
     CfCount(CfCountParams),
+    CfInfo(CfInfoParams),
 }

@@ -33,3 +33,6 @@ mod geo_tests;
 
 #[cfg(test)]
 mod cuckoo_tests;
+
+#[cfg(test)]
+mod tdigest_tests;

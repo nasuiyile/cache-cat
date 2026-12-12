@@ -118,6 +118,7 @@ fn read_request_inner<const REPLICATED: bool>(
         ReadOperation::BfScanDump(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::CfExists(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::CfCount(param) => my_cache.execute_read(param, db_number, read_clock),
+        ReadOperation::CfInfo(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::Ping(param) => param.execute(),
         ReadOperation::Echo(param) => param.execute(),
         ReadOperation::GeoHash(param) => my_cache.execute_read(param, db_number, read_clock),
@@ -229,6 +230,7 @@ fn base_request_inner(
         BaseOperation::CfAdd(param) => my_cache.execute_compute(param, update),
         BaseOperation::CfDel(param) => my_cache.execute_compute(param, update),
         BaseOperation::CfReserve(param) => my_cache.execute_compute(param, update),
+        BaseOperation::TDigestCreate(param) => my_cache.execute_compute(param, update),
     }
 }
 

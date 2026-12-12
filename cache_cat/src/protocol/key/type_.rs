@@ -56,6 +56,7 @@ pub(crate) fn value_object_to_type_string(value_obj: &ValueObject) -> &'static s
         ValueObject::Stream(_) => "stream",
         ValueObject::Json(_) => "ReJSON-RL",
         ValueObject::Cuckoo(_) => "MBbloomCF",
+        ValueObject::TDigest(_) => "TDIS-TYPE",
     }
 }
 

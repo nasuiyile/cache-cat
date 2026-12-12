@@ -5,6 +5,10 @@ use crate::raft::types::core::structure::cuckoo_filter::CuckooError;
 pub(super) const MAX_EXPANSIONS_REACHED: &str = "Maximum expansions reached";
 pub(super) const NOT_FOUND: &str = "Not found";
 
+/// The reply of RedisBloom's `statusStrerror` for a missing key, which CF.INFO
+/// gives. CF.DEL words the same condition as `NOT_FOUND` above.
+pub(super) const KEY_NOT_FOUND: &str = "ERR not found";
+
 /// RedisBloom words the same engine failure differently while a filter is
 /// created and while an item is inserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

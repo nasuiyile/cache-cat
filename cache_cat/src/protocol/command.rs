@@ -20,6 +20,7 @@ use crate::protocol::cf::cf_add::CfAddCommand;
 use crate::protocol::cf::cf_count::CfCountCommand;
 use crate::protocol::cf::cf_del::CfDelCommand;
 use crate::protocol::cf::cf_exists::CfExistsCommand;
+use crate::protocol::cf::cf_info::CfInfoCommand;
 use crate::protocol::cf::cf_reserve::CfReserveCommand;
 use crate::protocol::connection::auth::AuthCommand;
 use crate::protocol::connection::client::core::ClientCommand;
@@ -136,6 +137,7 @@ use crate::protocol::string::psetex::PSetExCommand;
 use crate::protocol::string::set::SetCommand;
 use crate::protocol::string::setex::SetExCommand;
 use crate::protocol::string::setnx::SetNxCommand;
+use crate::protocol::tdigest::tdigest_create::TDigestCreateCommand;
 use crate::protocol::transaction::TransactionQueue;
 use crate::protocol::transaction::discard::DiscardCommand;
 use crate::protocol::transaction::exec::ExecCommand;
@@ -510,6 +512,8 @@ impl CommandFactory {
         factory.register("CF.DEL", CfDelCommand);
         factory.register("CF.COUNT", CfCountCommand);
         factory.register("CF.RESERVE", CfReserveCommand);
+        factory.register("CF.INFO", CfInfoCommand);
+        factory.register("TDIGEST.CREATE", TDigestCreateCommand);
         // Stream
         factory.register("XADD", XAddCommand);
         factory.register("XREAD", XReadCommand);

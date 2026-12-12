@@ -168,6 +168,7 @@ impl fmt::Display for Request {
                 ReadOperation::BfScanDump(req) => write!(f, "BfScanDump: {}", req),
                 ReadOperation::CfExists(req) => write!(f, "CfExists: {}", req),
                 ReadOperation::CfCount(req) => write!(f, "CfCount: {}", req),
+                ReadOperation::CfInfo(req) => write!(f, "CfInfo: {}", req),
                 ReadOperation::Ping(req) => write!(f, "Ping: {}", req),
                 ReadOperation::Echo(req) => write!(f, "Echo: {}", req),
                 ReadOperation::GeoHash(req) => write!(f, "GeoHash: {}", req),
@@ -234,6 +235,7 @@ impl fmt::Display for Request {
                 BaseOperation::CfAdd(req) => write!(f, "CfAdd: {}", req),
                 BaseOperation::CfDel(req) => write!(f, "CfDel: {}", req),
                 BaseOperation::CfReserve(req) => write!(f, "CfReserve: {}", req),
+                BaseOperation::TDigestCreate(req) => write!(f, "TDigestCreate: {}", req),
             },
             Operation::Redis(op) => match op {
                 RedisOperation::RedisSet(req) => write!(f, "RedisSet: {}", req),

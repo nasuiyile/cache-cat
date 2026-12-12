@@ -40,6 +40,13 @@ const SUB_FILTER_MAX_BYTES: u64 = 1 << 32;
 
 const EMPTY_SLOT: u8 = 0;
 
+/// `sizeof(CuckooFilter)` and `sizeof(SubCF)` in a 64-bit RedisBloom. The size
+/// CF.INFO reports is built from these and the slot counts, as `CFMemUsage`
+/// does it: the number is the one Redis gives, and it is the same on every
+/// node, which a size measured from this process's allocations would not be.
+const REDIS_FILTER_BYTES: u64 = 40;
+const REDIS_SUB_FILTER_BYTES: u64 = 16;
+
 /// A deletion compacts the filter once the deletions since the last compaction
 /// exceed this share of the stored items. RedisBloom compares in double
 /// precision, and so does this engine: one IEEE multiplication and comparison
@@ -54,6 +61,24 @@ pub enum CuckooError {
     NoSpace,
     /// The next sub-filter would exceed the size this engine accepts.
     TooLarge,
+}
+
+/// The numbers CF.INFO reports, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CuckooInfo {
+    /// Bytes the filter occupies in RedisBloom (`CFMemUsage`).
+    pub size: u64,
+    /// Buckets of the first sub-filter, not of the whole chain.
+    pub num_buckets: u64,
+    pub num_filters: u64,
+    /// Fingerprints currently stored; a deletion takes one off again.
+    pub num_items: u64,
+    /// Deletions since the last compaction, not since creation.
+    pub num_deletes: u64,
+    pub bucket_size: u8,
+    /// The factor in use, already rounded up to a power of two.
+    pub expansion: u16,
+    pub max_iterations: u16,
 }
 
 /// A chain of sub-filters. Lookups probe all of them; inserts take the first
@@ -246,7 +271,29 @@ impl CuckooFilter {
         self.filters.len()
     }
 
-    /// Heap owned by the filter: the sub-filter table and every slot array.
+    /// The numbers CF.INFO reports. Each follows from replicated state alone,
+    /// so replicas agree on all of them; no slot is read.
+    pub fn info(&self) -> CuckooInfo {
+        let num_filters = self.filters.len() as u64;
+        let slots = self
+            .filters
+            .iter()
+            .map(|filter| filter.slots.len() as u64)
+            .sum::<u64>();
+        CuckooInfo {
+            size: REDIS_FILTER_BYTES + REDIS_SUB_FILTER_BYTES * num_filters + slots,
+            num_buckets: self.num_buckets,
+            num_filters,
+            num_items: self.num_items,
+            num_deletes: self.num_deletes,
+            bucket_size: self.bucket_size,
+            expansion: self.expansion,
+            max_iterations: self.max_iterations,
+        }
+    }
+
+    /// Heap owned by the filter in this process: the sub-filter table and
+    /// every slot array, at their allocated capacity.
     pub fn estimated_heap_usage(&self) -> usize {
         let table = self
             .filters
@@ -540,6 +587,72 @@ mod tests {
             assert!(bytes <= SUB_FILTER_MAX_BYTES, "{bucket_size}");
         }
         assert_eq!(next_power_of_two(u64::from(CUCKOO_MAX_EXPANSION)), 32768);
+    }
+
+    fn numbers(filter: &CuckooFilter) -> [u64; 8] {
+        let info = filter.info();
+        [
+            info.size,
+            info.num_buckets,
+            info.num_filters,
+            info.num_items,
+            info.num_deletes,
+            u64::from(info.bucket_size),
+            u64::from(info.expansion),
+            u64::from(info.max_iterations),
+        ]
+    }
+
+    #[test]
+    fn info_reports_the_numbers_of_redisbloom() {
+        // What Redis shows for a new default filter: 40 bytes for the filter,
+        // 16 for its sub-filter and 1024 slots.
+        let mut filter = CuckooFilter::redis_default().unwrap();
+        assert_eq!(numbers(&filter), [1080, 512, 1, 0, 0, 2, 1, 20]);
+
+        // A second sub-filter adds its 16 bytes and its slots. The bucket
+        // count stays that of the first sub-filter.
+        for _ in 0..5 {
+            filter.insert(b"").unwrap();
+        }
+        assert_eq!(numbers(&filter), [2120, 512, 2, 5, 0, 2, 1, 20]);
+        // Deleting the copy in it compacts the chain, and a compaction starts
+        // the deletion count again.
+        assert!(filter.delete(b""));
+        assert_eq!(numbers(&filter), [1080, 512, 1, 4, 0, 2, 1, 20]);
+        // A single sub-filter is never compacted, so there the deletions add up.
+        assert!(filter.delete(b"") && filter.delete(b""));
+        assert_eq!(numbers(&filter), [1080, 512, 1, 2, 2, 2, 1, 20]);
+
+        // Sizes are reported as rounded at creation: 333 buckets became 512,
+        // expansion 3 became 4.
+        let custom = CuckooFilter::new(1000, 3, 7, 3).unwrap();
+        assert_eq!(numbers(&custom), [40 + 16 + 1536, 512, 1, 0, 0, 3, 4, 7]);
+        // Sub-filters of 8, 32 and 128 slots.
+        let mut grown = CuckooFilter::new(8, 2, 1, 4).unwrap();
+        for _ in 0..9 {
+            grown.insert(b"").unwrap();
+        }
+        assert_eq!(
+            numbers(&grown),
+            [40 + 3 * 16 + 8 + 32 + 128, 4, 3, 9, 0, 2, 4, 1]
+        );
+    }
+
+    #[test]
+    fn info_does_not_depend_on_allocated_capacity() {
+        let mut filter = CuckooFilter::redis_default().unwrap();
+        for _ in 0..5 {
+            filter.insert(b"").unwrap();
+        }
+        let info = filter.info();
+        let heap = filter.estimated_heap_usage();
+        // Spare capacity is local: a replica that grew the filter in place
+        // has some, one that copied the filter during a snapshot has none.
+        filter.filters.reserve(64);
+        filter.filters[0].slots.reserve(4096);
+        assert!(filter.estimated_heap_usage() > heap);
+        assert_eq!(filter.info(), info);
     }
 
     #[test]

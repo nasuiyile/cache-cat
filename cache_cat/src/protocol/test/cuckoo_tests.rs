@@ -1753,3 +1753,404 @@ async fn cf_reserve_snapshot_cas_replays_every_scan_cut() {
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
 }
+
+const KEY_NOT_FOUND: &str = "-ERR not found\r\n";
+
+/// CF.INFO of a default filter that holds one item, as RESP2 sends it. RESP3
+/// sends the same names and numbers as a map of eight entries.
+const DEFAULT_INFO: &str = "*16\r\n\
+    +Size\r\n:1080\r\n\
+    +Number of buckets\r\n:512\r\n\
+    +Number of filters\r\n:1\r\n\
+    +Number of items inserted\r\n:1\r\n\
+    +Number of items deleted\r\n:0\r\n\
+    +Bucket size\r\n:2\r\n\
+    +Expansion rate\r\n:1\r\n\
+    +Max iterations\r\n:20\r\n";
+
+/// The numbers of a CF.INFO reply in its order: size, buckets, filters, items
+/// inserted, items deleted, bucket size, expansion rate, max iterations.
+fn info(reply: Value) -> [u64; 8] {
+    let Value::Map(fields) = reply else {
+        panic!("not a CF.INFO reply: {reply:?}");
+    };
+    let numbers = fields
+        .into_iter()
+        .map(|(_, number)| integer(number))
+        .collect::<Vec<_>>();
+    numbers.try_into().unwrap()
+}
+
+#[test]
+fn cf_info_reports_the_layout_and_counters_and_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["CF.ADD", "cf", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["PEXPIRE", "cf", "100000"])), ":1\r\n");
+    let stored = filter(&cache, "cf").unwrap();
+
+    let reply = run(&cache, &["CF.INFO", "cf"]);
+    assert_eq!(
+        String::from_utf8(reply.encode_proto(2)).unwrap(),
+        DEFAULT_INFO
+    );
+    assert_eq!(
+        String::from_utf8(reply.encode_proto(3)).unwrap(),
+        DEFAULT_INFO.replacen("*16", "%8", 1)
+    );
+    assert_eq!(info(reply), [1080, 512, 1, 1, 0, 2, 1, 20]);
+    // Reading changes neither a byte of the filter nor the TTL.
+    assert_eq!(filter(&cache, "cf").unwrap(), stored);
+
+    // The filter is gone for a read whose clock has reached the expiration.
+    let expire_at = stored.0.unwrap();
+    assert_eq!(
+        read_at(&cache, &["CF.INFO", "cf"], expire_at - 1),
+        DEFAULT_INFO
+    );
+    assert_eq!(
+        read_at(&cache, &["CF.INFO", "cf"], expire_at),
+        KEY_NOT_FOUND
+    );
+
+    // The item count follows deletions. The deletion count adds up as long as
+    // the filter is not compacted, and a deletion that misses is not counted.
+    for (args, expected) in [
+        (["CF.ADD", "cf", "b"], [1080, 512, 1, 2, 0, 2, 1, 20]),
+        (["CF.DEL", "cf", "a"], [1080, 512, 1, 1, 1, 2, 1, 20]),
+        (["CF.DEL", "cf", "a"], [1080, 512, 1, 1, 1, 2, 1, 20]),
+        (["CF.DEL", "cf", "b"], [1080, 512, 1, 0, 2, 2, 1, 20]),
+        (["CF.ADD", "cf", "c"], [1080, 512, 1, 1, 2, 2, 1, 20]),
+    ] {
+        run(&cache, &args);
+        assert_eq!(info(run(&cache, &["CF.INFO", "cf"])), expected, "{args:?}");
+    }
+
+    // A reserved filter reports its layout as rounded at creation: 333 buckets
+    // became 512 and expansion 3 became 4. Without expansion the rate is 0.
+    let args = [
+        "CF.RESERVE",
+        "custom",
+        "1000",
+        "BUCKETSIZE",
+        "3",
+        "MAXITERATIONS",
+        "7",
+        "EXPANSION",
+        "3",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(
+        info(run(&cache, &["CF.INFO", "custom"])),
+        [40 + 16 + 1536, 512, 1, 0, 0, 3, 4, 7]
+    );
+    let args = ["CF.RESERVE", "fixed", "8", "EXPANSION", "0"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(
+        info(run(&cache, &["CF.INFO", "fixed"])),
+        [40 + 16 + 8, 4, 1, 0, 0, 2, 0, 20]
+    );
+}
+
+#[test]
+fn cf_info_checks_arity_and_tells_a_missing_key_from_another_type() {
+    let cache = MyCache::new(2).unwrap();
+    for args in [&["CF.INFO"][..], &["CF.INFO", "cf", "SIZE"]] {
+        assert_eq!(
+            text(run(&cache, args)),
+            "-ERR wrong number of arguments for 'cf.info' command\r\n",
+            "{args:?}"
+        );
+    }
+
+    // Unlike the lookups and CF.DEL, CF.INFO reports another type as such.
+    let missing = run(&cache, &["CF.INFO", "cf"]);
+    assert_eq!(missing.encode_proto(2), KEY_NOT_FOUND.as_bytes());
+    assert_eq!(missing.encode_proto(3), KEY_NOT_FOUND.as_bytes());
+    assert_eq!(filter(&cache, "cf"), None);
+
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["BF.ADD", "bloom", "a"])), ":1\r\n");
+    for key in ["text", "bloom"] {
+        assert_eq!(text(run(&cache, &["CF.INFO", key])), WRONG_TYPE, "{key}");
+    }
+    assert_eq!(text(run(&cache, &["CF.ADD", "cf", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["BF.INFO", "cf"])), WRONG_TYPE);
+    assert_eq!(text(run(&cache, &["CF.INFO", "cf"])), DEFAULT_INFO);
+}
+
+#[test]
+fn cf_info_follows_growth_deletion_and_compaction() {
+    let cache = MyCache::new(2).unwrap();
+    // One item fits four times into a sub-filter of the default layout, and
+    // each sub-filter adds 16 bytes and 1024 slots to the size.
+    for copy in 1..=125 {
+        assert_eq!(text(run(&cache, &["CF.ADD", "cf", "dup"])), ":1\r\n");
+        let filters = (copy + 3) / 4;
+        assert_eq!(
+            info(run(&cache, &["CF.INFO", "cf"])),
+            [40 + filters * 1040, 512, filters, copy, 0, 2, 1, 20],
+            "{copy}"
+        );
+    }
+
+    // Deletions empty the newest sub-filters but leave them in the chain,
+    // until the twelfth exceeds a tenth of the 113 remaining items. The
+    // compaction drops three empty sub-filters and starts the count again.
+    for deleted in 1..=11 {
+        assert_eq!(text(run(&cache, &["CF.DEL", "cf", "dup"])), ":1\r\n");
+        assert_eq!(
+            info(run(&cache, &["CF.INFO", "cf"])),
+            [33320, 512, 32, 125 - deleted, deleted, 2, 1, 20],
+            "{deleted}"
+        );
+    }
+    assert_eq!(text(run(&cache, &["CF.DEL", "cf", "dup"])), ":1\r\n");
+    assert_eq!(
+        info(run(&cache, &["CF.INFO", "cf"])),
+        [40 + 29 * 1040, 512, 29, 113, 0, 2, 1, 20]
+    );
+
+    // With EXPANSION 2 sub-filter k holds 8 * 2^k slots. The bucket count
+    // reported is still that of the first one.
+    let args = ["CF.RESERVE", "grow", "8", "EXPANSION", "2"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    for item in 0..400 {
+        let args = ["CF.ADD", "grow", &format!("item:{item}")];
+        assert_eq!(text(run(&cache, &args)), ":1\r\n");
+        let [size, buckets, filters, items, ..] = info(run(&cache, &["CF.INFO", "grow"]));
+        assert_eq!(size, 40 + 16 * filters + 8 * ((1 << filters) - 1), "{item}");
+        assert_eq!((buckets, items), (4, item + 1));
+    }
+    let [.., bucket_size, expansion, max_iterations] = info(run(&cache, &["CF.INFO", "grow"]));
+    assert_eq!((bucket_size, expansion, max_iterations), (2, 2, 20));
+    assert!(filter(&cache, "grow").unwrap().1.filter_count() >= 6);
+}
+
+#[test]
+fn cf_info_inside_exec_and_lua_sees_the_writes_before_it() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["CF.INFO", "cf"],
+        &["CF.RESERVE", "cf", "64", "BUCKETSIZE", "4"],
+        &["CF.INFO", "cf"],
+        &["CF.ADD", "cf", "a"],
+        &["CF.ADD", "cf", "a"],
+        &["CF.INFO", "cf"],
+        &["CF.DEL", "cf", "a"],
+        &["CF.INFO", "cf"],
+        &["CF.INFO", "text"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    // Each info is a map of its own in RESP3 and sixteen elements in RESP2.
+    let resp2 = String::from_utf8(reply.encode_proto(2)).unwrap();
+    let resp3 = String::from_utf8(reply.encode_proto(3)).unwrap();
+    assert!(resp2.starts_with(&format!(
+        "*9\r\n{KEY_NOT_FOUND}+OK\r\n*16\r\n+Size\r\n:120\r\n"
+    )));
+    assert!(resp3.starts_with(&format!(
+        "*9\r\n{KEY_NOT_FOUND}+OK\r\n%8\r\n+Size\r\n:120\r\n"
+    )));
+    assert_eq!(resp2.matches("*16\r\n").count(), 3);
+    assert_eq!(resp3.matches("%8\r\n").count(), 3);
+    assert!(resp2.ends_with(WRONG_TYPE) && resp3.ends_with(WRONG_TYPE));
+
+    let Value::Array(Some(replies)) = reply else {
+        panic!("{reply:?}");
+    };
+    let numbers = [2, 5, 7].map(|index| info(replies[index].clone()));
+    assert_eq!(numbers[0], [120, 16, 1, 0, 0, 4, 1, 20]);
+    assert_eq!(numbers[1], [120, 16, 1, 2, 0, 4, 1, 20]);
+    assert_eq!(numbers[2], [120, 16, 1, 1, 1, 4, 1, 20]);
+
+    // A script reads the numbers by position and can decide on them: this one
+    // stores copies of an item until the filter has three sub-filters.
+    let script = eval(
+        "redis.call('CF.RESERVE', KEYS[1], 1024) \
+         while redis.call('CF.INFO', KEYS[1])[6] < 3 do \
+           redis.call('CF.ADD', KEYS[1], ARGV[1]) \
+         end \
+         local info = redis.call('CF.INFO', KEYS[1]) \
+         return {info[2], info[4], info[6], info[8], info[10]}",
+        &["lua"],
+        &["dup"],
+    );
+    assert_eq!(
+        text(apply(&cache, script, 20, None)),
+        "*5\r\n:3160\r\n:512\r\n:3\r\n:9\r\n:0\r\n"
+    );
+    assert_eq!(filter(&cache, "lua").unwrap().1.num_items(), 9);
+
+    let missing = eval("return redis.pcall('CF.INFO', KEYS[1])", &["none"], &[]);
+    assert_eq!(text(apply(&cache, missing, 30, None)), KEY_NOT_FOUND);
+    assert_eq!(filter(&cache, "none"), None);
+}
+
+#[tokio::test]
+async fn cf_info_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
+    // Stores an item only while the filter is smaller than a limit, so the
+    // size CF.INFO reports decides which commands write. A size taken from
+    // allocated capacity would differ between the two replicas below.
+    const BOUNDED: &str = "local info = redis.call('CF.INFO', KEYS[1]) \
+                           if info[2] < tonumber(ARGV[2]) then \
+                             redis.call('CF.ADD', KEYS[1], ARGV[1]) \
+                           end \
+                           return {info[2], info[6], info[8]}";
+    // One replica applies the log normally and grows the filter in place; the
+    // other is in the snapshot `Start` phase and publishes a copy per write.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let full = dump(&snapshotting).await;
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 1;
+    let reserve = || command(&["CF.RESERVE", "cf", "8", "EXPANSION", "2"]);
+    assert_eq!(text(apply(&plain, reserve(), clock, None)), "+OK\r\n");
+    let snapshot = Some((&mut queue, &mut revision));
+    assert_eq!(
+        text(apply(&snapshotting, reserve(), clock, snapshot)),
+        "+OK\r\n"
+    );
+
+    let mut written = 0;
+    for step in 0..1500 {
+        let item = format!("item:{step}");
+        clock += 1;
+        let script = || eval(BOUNDED, &["cf"], &[&item, "1000"]);
+        let expected = text(apply(&plain, script(), clock, None));
+        let recorded = queue.len();
+        let snapshot = Some((&mut queue, &mut revision));
+        let reply = text(apply(&snapshotting, script(), clock, snapshot));
+        assert_eq!(reply, expected, "{item}");
+        // The info is not recorded; the CF.ADD it allowed is.
+        written += queue.len() - recorded;
+        assert!(queue.len() - recorded <= 1, "{item}");
+    }
+    // The seventh sub-filter took the size past the limit, and nothing was
+    // stored after that.
+    let expected = filter(&plain, "cf").unwrap();
+    assert_eq!(filter(&snapshotting, "cf").unwrap(), expected);
+    assert_eq!(expected.1.num_items(), written as u64);
+    assert!((1..1500).contains(&written), "{written}");
+    assert_eq!(
+        info(read_request_info(&plain, "cf")),
+        [40 + 16 * 7 + 8 * 127, 4, 7, written as u64, 0, 2, 2, 20]
+    );
+    assert_eq!(queue.len(), written + 1);
+    assert!(matches!(queue[0].request, BaseOperation::CfReserve(_)));
+    assert!(
+        queue[1..]
+            .iter()
+            .all(|delta| matches!(delta.request, BaseOperation::CfAdd(_)))
+    );
+
+    // Infos alone take no record and no revision, and create no key.
+    let before = (queue.len(), revision);
+    let infos = exec(&[&["CF.INFO", "cf"], &["CF.INFO", "none"]]);
+    let snapshot = Some((&mut queue, &mut revision));
+    let reply = text(apply(&snapshotting, infos, clock + 1, snapshot));
+    assert!(
+        reply.starts_with("*2\r\n*16\r\n+Size\r\n:1168\r\n"),
+        "{reply}"
+    );
+    assert!(reply.ends_with(KEY_NOT_FOUND), "{reply}");
+    assert_eq!((queue.len(), revision), before);
+    assert_eq!(filter(&snapshotting, "none"), None);
+
+    // The snapshot taken before these writes plus the records gives the live
+    // filter, so replay does not need the infos.
+    let restored = restore(&full, &queue, clock).await;
+    assert_eq!(filter(&restored, "cf").unwrap(), expected);
+    assert_eq!(
+        info(read_request_info(&restored, "cf")),
+        info(read_request_info(&plain, "cf"))
+    );
+}
+
+/// CF.INFO of `key` on the lease-read path.
+fn read_request_info(cache: &MyCache, key: &str) -> Value {
+    let Operation::Read(read) = command(&["CF.INFO", key]) else {
+        unreachable!()
+    };
+    read_request(cache, read, 0, 1_000_000)
+}
+
+#[test]
+fn cf_info_never_observes_a_write_in_progress() {
+    // One item fits four times into a sub-filter, so while copies of it are
+    // added the filter has exactly (items + 3) / 4 sub-filters. An info that
+    // took the counter and the chain from different moments would break that.
+    const KEYS: u64 = 40;
+    const COPIES: u64 = 125;
+    let cache = MyCache::new(2).unwrap();
+    let keys = (0..KEYS).map(|key| format!("cf:{key}")).collect::<Vec<_>>();
+
+    let observe = |adding: bool, clock: u64| {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut seen = vec![if adding { 0 } else { COPIES }; keys.len()];
+                    loop {
+                        let finished = done.load(Ordering::Acquire);
+                        for (key, seen) in keys.iter().zip(&mut seen) {
+                            let reply = read_request_info(&cache, key);
+                            if matches!(reply, Value::Error(_)) {
+                                // Not created yet.
+                                assert!(adding && *seen == 0, "{key}");
+                                continue;
+                            }
+                            let [size, _, filters, items, deletes, ..] = info(reply);
+                            assert_eq!(size, 40 + filters * 1040, "{key}");
+                            if adding {
+                                assert!(items >= *seen, "{key}: {seen} then {items}");
+                                assert_eq!((filters, deletes), ((items + 3) / 4, 0), "{key}");
+                            } else {
+                                // Deletions never add a sub-filter, and the
+                                // count since the last compaction cannot
+                                // exceed the deletions so far.
+                                assert!(items <= *seen, "{key}: {seen} then {items}");
+                                assert!(filters >= (items + 3) / 4 && filters <= 32, "{key}");
+                                assert!(deletes <= COPIES - items, "{key}");
+                            }
+                            *seen = items;
+                        }
+                        if finished {
+                            break;
+                        }
+                    }
+                });
+            }
+
+            // The second half of the keys is written in the snapshot `Start`
+            // phase, where a write changes a copy and then publishes it.
+            let mut queue = Vec::new();
+            let mut revision = 0;
+            let name = if adding { "CF.ADD" } else { "CF.DEL" };
+            let mut clock = clock;
+            for (index, key) in keys.iter().enumerate() {
+                for _ in 0..COPIES {
+                    clock += 1;
+                    let snapshot = (index >= keys.len() / 2).then_some((&mut queue, &mut revision));
+                    let reply = apply(&cache, command(&[name, key, "dup"]), clock, snapshot);
+                    assert_eq!(text(reply), ":1\r\n", "{key}");
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+    };
+
+    observe(true, 2_000);
+    for key in &keys {
+        assert_eq!(
+            info(read_request_info(&cache, key)),
+            [33320, 512, 32, 125, 0, 2, 1, 20]
+        );
+    }
+    observe(false, 20_000);
+    for key in &keys {
+        let [_, _, filters, items, ..] = info(read_request_info(&cache, key));
+        assert_eq!((filters, items), (1, 0), "{key}");
+    }
+}

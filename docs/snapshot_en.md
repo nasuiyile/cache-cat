@@ -129,6 +129,8 @@ Sparse shrinking at deletion-batch boundaries uses local capacities and can ther
 
 The full data of a cuckoo filter is its complete physical layout: the order of the sub-filters, their bucket counts, and every slot byte. CAS replay runs the recorded commands on that layout. Eviction, expansion, deletion and compaction are deterministic, so the result is byte-identical to live application. Snapshot tests must compare whole filters, not only lookup results.
 
+The full data of a t-digest is its complete state: the compression, the extremes, both node arrays with their unmerged tail, the weights and the compression counter. The digest is not compressed before it is written; a restored node would otherwise hold centroids that the other nodes do not have. CAS replay runs the recorded commands on that state. Snapshot tests must compare whole digests, not only query results.
+
 `FLUSHDB` and `FLUSHALL` need a revision cutoff. During recovery they remove only values with revisions less than the flush revision. Values written after that flush may already be present in the full snapshot and must survive its replay. This traversal occurs only during snapshot recovery; ordinary flushes still clear the database directly.
 
 ## Local Revisions and Raft

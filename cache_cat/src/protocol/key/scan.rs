@@ -190,6 +190,7 @@ mod tests {
     use crate::raft::types::core::structure::scan_set::ScanSet;
     use crate::raft::types::core::structure::sorted_set::SortedSet;
     use crate::raft::types::core::structure::stream::RedisStream;
+    use crate::raft::types::core::structure::tdigest::TDigest;
     use crate::raft::types::core::value_object::ValueObject;
     use parking_lot::{Mutex, RwLock};
     use std::collections::{BTreeSet, VecDeque};
@@ -446,6 +447,10 @@ mod tests {
                     CuckooFilter::redis_default().unwrap(),
                 ))),
             ),
+            (
+                "tdigest",
+                ValueObject::TDigest(Arc::new(RwLock::new(TDigest::new(100).unwrap()))),
+            ),
         ];
         for (key, value) in values {
             cache.databases[0]
@@ -461,6 +466,7 @@ mod tests {
             ("MBbloom--", vec!["bloom"]),
             ("stream", vec!["stream"]),
             ("MBbloomCF", vec!["cuckoo"]),
+            ("TDIS-TYPE", vec!["tdigest"]),
             ("none", vec![]),
             ("", vec![]),
             ("unknown", vec![]),

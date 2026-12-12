@@ -21,6 +21,7 @@ mod raft_command;
 pub mod sentinel;
 pub mod server;
 pub mod stream;
+pub mod tdigest;
 mod test;
 
 /// Redis compatibility baseline advertised to clients, independent of the
