@@ -114,6 +114,7 @@ use crate::protocol::string::psetex::PSetExCommand;
 use crate::protocol::string::set::SetCommand;
 use crate::protocol::string::setex::SetExCommand;
 use crate::protocol::string::setnx::SetNxCommand;
+use crate::protocol::tdigest::tdigest_add::TDigestAddCommand;
 use crate::protocol::tdigest::tdigest_create::TDigestCreateCommand;
 use crate::protocol::zset::zadd::ZAddCommand;
 use crate::protocol::zset::zcard::ZCardCommand;
@@ -314,6 +315,7 @@ impl RaftCommandFactory {
         factory.register("CF.RESERVE", CfReserveCommand);
         factory.register("CF.INFO", CfInfoCommand);
         factory.register("TDIGEST.CREATE", TDigestCreateCommand);
+        factory.register("TDIGEST.ADD", TDigestAddCommand);
         factory
     }
 

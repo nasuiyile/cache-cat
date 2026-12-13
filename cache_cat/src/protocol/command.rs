@@ -137,6 +137,7 @@ use crate::protocol::string::psetex::PSetExCommand;
 use crate::protocol::string::set::SetCommand;
 use crate::protocol::string::setex::SetExCommand;
 use crate::protocol::string::setnx::SetNxCommand;
+use crate::protocol::tdigest::tdigest_add::TDigestAddCommand;
 use crate::protocol::tdigest::tdigest_create::TDigestCreateCommand;
 use crate::protocol::transaction::TransactionQueue;
 use crate::protocol::transaction::discard::DiscardCommand;
@@ -514,6 +515,7 @@ impl CommandFactory {
         factory.register("CF.RESERVE", CfReserveCommand);
         factory.register("CF.INFO", CfInfoCommand);
         factory.register("TDIGEST.CREATE", TDigestCreateCommand);
+        factory.register("TDIGEST.ADD", TDigestAddCommand);
         // Stream
         factory.register("XADD", XAddCommand);
         factory.register("XREAD", XReadCommand);

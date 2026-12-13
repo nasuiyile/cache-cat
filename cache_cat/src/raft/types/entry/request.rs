@@ -236,6 +236,7 @@ impl fmt::Display for Request {
                 BaseOperation::CfDel(req) => write!(f, "CfDel: {}", req),
                 BaseOperation::CfReserve(req) => write!(f, "CfReserve: {}", req),
                 BaseOperation::TDigestCreate(req) => write!(f, "TDigestCreate: {}", req),
+                BaseOperation::TDigestAdd(req) => write!(f, "TDigestAdd: {}", req),
             },
             Operation::Redis(op) => match op {
                 RedisOperation::RedisSet(req) => write!(f, "RedisSet: {}", req),

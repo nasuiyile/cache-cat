@@ -231,6 +231,7 @@ fn base_request_inner(
         BaseOperation::CfDel(param) => my_cache.execute_compute(param, update),
         BaseOperation::CfReserve(param) => my_cache.execute_compute(param, update),
         BaseOperation::TDigestCreate(param) => my_cache.execute_compute(param, update),
+        BaseOperation::TDigestAdd(param) => my_cache.execute_compute(param, update),
     }
 }
 

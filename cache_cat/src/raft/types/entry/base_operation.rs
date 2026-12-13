@@ -47,6 +47,7 @@ use crate::protocol::string::incr::IncrReq;
 use crate::protocol::string::incrby::IncrByReq;
 use crate::protocol::string::incrbyfloat::IncrByFloatReq;
 use crate::protocol::string::set::SetReq;
+use crate::protocol::tdigest::tdigest_add::TDigestAddReq;
 use crate::protocol::tdigest::tdigest_create::TDigestCreateReq;
 use crate::protocol::zset::zadd::ZAddReq;
 use crate::protocol::zset::zincrby::ZIncrByReq;
@@ -130,6 +131,7 @@ pub enum BaseOperation {
     CfReserve(CfReserveReq),
     // tdigest
     TDigestCreate(TDigestCreateReq),
+    TDigestAdd(TDigestAddReq),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
