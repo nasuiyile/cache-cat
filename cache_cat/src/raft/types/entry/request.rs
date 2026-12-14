@@ -169,6 +169,7 @@ impl fmt::Display for Request {
                 ReadOperation::CfExists(req) => write!(f, "CfExists: {}", req),
                 ReadOperation::CfCount(req) => write!(f, "CfCount: {}", req),
                 ReadOperation::CfInfo(req) => write!(f, "CfInfo: {}", req),
+                ReadOperation::TDigestQuantile(req) => write!(f, "TDigestQuantile: {}", req),
                 ReadOperation::Ping(req) => write!(f, "Ping: {}", req),
                 ReadOperation::Echo(req) => write!(f, "Echo: {}", req),
                 ReadOperation::GeoHash(req) => write!(f, "GeoHash: {}", req),

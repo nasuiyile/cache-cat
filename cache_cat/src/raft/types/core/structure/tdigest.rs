@@ -13,14 +13,22 @@
 //! snapshot stores it exactly as it is.
 //!
 //! The same samples must build the same digest on every replica and during
-//! snapshot replay. A compression therefore sorts with a port of the
-//! `t-digest-c` sorter, since nodes of equal mean merge differently depending
-//! on the order a sorter leaves them in, and takes its one logarithm from the
-//! `libm` crate rather than from the platform. Everything else is IEEE
-//! arithmetic in the order of the C source.
+//! snapshot replay, and the digest Redis builds from them. A compression
+//! therefore orders its nodes exactly as the `t-digest-c` sorter does, since
+//! nodes of equal mean merge differently depending on the order a sorter
+//! leaves them in, and takes its one logarithm from the `libm` crate rather
+//! than from the platform. Everything else is IEEE arithmetic in the order of
+//! the C source.
+//!
+//! A query needs every sample merged. `t-digest-c` compresses the digest it
+//! reads for that, which would change replicated state outside the log. Here
+//! a query leaves the digest as it is and reads the centroids a compression
+//! would produce from a copy, kept beside the digest until the next write.
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt;
+use std::sync::OnceLock;
 
 /// `TD_DEFAULT_COMPRESSION`: what TDIGEST.CREATE uses when no compression is
 /// given.
@@ -78,6 +86,70 @@ pub struct TDigest {
     /// which never exceeds `capacity()`.
     means: Vec<f64>,
     weights: Vec<i64>,
+    /// The centroids queries read while there is an unmerged tail. Not part of
+    /// the state: every method that changes the digest clears it.
+    #[serde(skip)]
+    view: ViewCache,
+}
+
+/// What a compression would make of a digest with an unmerged tail: the
+/// centroids and the weight they stand for.
+///
+/// `t-digest-c` gets these by compressing the digest whenever it is queried.
+/// Here the first query after a write builds them from a copy of the nodes,
+/// at the cost of that same compression, and later queries reuse them until
+/// the next write. The digest itself is left alone, so what a replica holds
+/// never depends on the queries it happened to serve.
+struct MergedView {
+    means: Vec<f64>,
+    weights: Vec<i64>,
+    weight: i64,
+}
+
+/// The view of a digest, built on first use. It is local to a node: a copy of
+/// the digest starts without one, two digests are equal whatever they have
+/// cached, and a snapshot does not contain it.
+#[derive(Default)]
+struct ViewCache(OnceLock<Box<MergedView>>);
+
+impl ViewCache {
+    fn clear(&mut self) {
+        self.0.take();
+    }
+
+    fn heap_usage(&self) -> usize {
+        self.0.get().map_or(0, |view| {
+            let nodes = view
+                .means
+                .capacity()
+                .saturating_add(view.weights.capacity());
+            nodes
+                .saturating_mul(size_of::<f64>())
+                .saturating_add(size_of::<MergedView>())
+        })
+    }
+}
+
+impl Clone for ViewCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for ViewCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for ViewCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "built"
+        } else {
+            "none"
+        })
+    }
 }
 
 impl TDigest {
@@ -101,6 +173,7 @@ impl TDigest {
             unmerged_weight: 0,
             means: Vec::new(),
             weights: Vec::new(),
+            view: ViewCache::default(),
         })
     }
 
@@ -163,6 +236,7 @@ impl TDigest {
         // infinity. No 64-bit weight comes near that, so the test, and the
         // logarithm it costs every sample, is left out.
 
+        self.view.clear();
         if mean < self.min {
             self.min = mean;
         }
@@ -203,44 +277,243 @@ impl TDigest {
     /// happens for a 64-bit weight above 1, so a compression here always
     /// completes.
     fn compress(&mut self) {
-        if self.means.len() == self.merged_nodes as usize {
+        if !self.has_tail() {
             return;
         }
-        NodeSorter {
-            means: &mut self.means,
-            weights: &mut self.weights,
-        }
-        .sort();
-        let total_weight = self.merged_weight as f64 + self.unmerged_weight as f64;
-        // A single sample has nothing to merge with.
-        if total_weight > 1.0 {
-            let centroids = merge_sorted(
-                &mut self.means,
-                &mut self.weights,
-                f64::from(self.compression),
-                total_weight,
-            );
-            self.means.truncate(centroids);
-            self.weights.truncate(centroids);
-        }
+        self.view.clear();
+        self.merged_weight = compress_nodes(
+            &mut self.means,
+            &mut self.weights,
+            self.compression,
+            self.merged_weight,
+            self.unmerged_weight,
+        );
         // At most `capacity()`, which fits.
         self.merged_nodes = self.means.len() as u32;
-        // The merged weight goes through a double as in the C source. Above
-        // 2^53 samples it is rounded, and from then on it need not equal the
-        // sum of the node weights. The cast saturates where C leaves the
-        // conversion undefined.
-        self.merged_weight = total_weight as i64;
         self.unmerged_weight = 0;
         self.total_compressions = self.total_compressions.wrapping_add(1);
     }
 
+    fn has_tail(&self) -> bool {
+        self.means.len() != self.merged_nodes as usize
+    }
+
+    /// For each fraction of the samples, an estimate of the value they stay
+    /// at or below, in the order asked (`td_quantiles` as TDIGEST.QUANTILE
+    /// calls it). An empty digest answers NaN.
+    ///
+    /// The digest is not changed. With an unmerged tail the first call builds
+    /// the centroids a compression would leave, which costs what that
+    /// compression costs, and calls until the next write reuse them.
+    ///
+    /// Each run of fractions that does not descend is answered by one pass
+    /// over the centroids, so fractions in ascending order cost one pass in
+    /// all, and fractions in descending order one pass each.
+    pub fn quantiles(&self, quantiles: &[f64]) -> Vec<f64> {
+        let centroids = self.centroids();
+        let mut values = Vec::with_capacity(quantiles.len());
+        let mut rest = quantiles;
+        while !rest.is_empty() {
+            let ascending = rest.windows(2).take_while(|pair| pair[0] <= pair[1]);
+            let (run, later) = rest.split_at(1 + ascending.count());
+            centroids.quantiles(run, &mut values);
+            rest = later;
+        }
+        values
+    }
+
+    /// The centroids a query reads: the nodes themselves when all of them are
+    /// merged, the view otherwise.
+    fn centroids(&self) -> Centroids<'_> {
+        let (means, weights, weight) = if self.has_tail() {
+            let view = self.view.0.get_or_init(|| Box::new(self.merged_view()));
+            (&view.means, &view.weights, view.weight)
+        } else {
+            (&self.means, &self.weights, self.merged_weight)
+        };
+        Centroids {
+            means,
+            weights,
+            weight,
+            min: self.min,
+            max: self.max,
+        }
+    }
+
+    /// Compresses a copy of the nodes by the steps `compress` takes, so the
+    /// view is what the digest itself would become.
+    fn merged_view(&self) -> MergedView {
+        let mut means = self.means.clone();
+        let mut weights = self.weights.clone();
+        let weight = compress_nodes(
+            &mut means,
+            &mut weights,
+            self.compression,
+            self.merged_weight,
+            self.unmerged_weight,
+        );
+        // The copy had room for the tail; the centroids need a fraction of it.
+        means.shrink_to_fit();
+        weights.shrink_to_fit();
+        MergedView {
+            means,
+            weights,
+            weight,
+        }
+    }
+
     /// Heap owned by the digest in this process: both node arrays at their
-    /// allocated capacity.
+    /// allocated capacity, and the view if queries have built one.
     pub fn estimated_heap_usage(&self) -> usize {
         let means = self.means.capacity().saturating_mul(size_of::<f64>());
         let weights = self.weights.capacity().saturating_mul(size_of::<i64>());
-        means.saturating_add(weights)
+        means
+            .saturating_add(weights)
+            .saturating_add(self.view.heap_usage())
     }
+}
+
+/// `td_compress` on the nodes alone: sorts them by mean, merges neighbours as
+/// far as the compression allows, and returns the weight the centroids stand
+/// for.
+fn compress_nodes(
+    means: &mut Vec<f64>,
+    weights: &mut Vec<i64>,
+    compression: u32,
+    merged_weight: i64,
+    unmerged_weight: i64,
+) -> i64 {
+    sort_nodes(means, weights);
+    let total_weight = merged_weight as f64 + unmerged_weight as f64;
+    // A single sample has nothing to merge with.
+    if total_weight > 1.0 {
+        let centroids = merge_sorted(means, weights, f64::from(compression), total_weight);
+        means.truncate(centroids);
+        weights.truncate(centroids);
+    }
+    // The weight goes through a double as in the C source. Above 2^53 samples
+    // it is rounded, and from then on it need not equal the sum of the node
+    // weights. The cast saturates where C leaves the conversion undefined.
+    total_weight as i64
+}
+
+/// The merged centroids of a digest as a query reads them, with its extremes.
+struct Centroids<'a> {
+    means: &'a [f64],
+    weights: &'a [i64],
+    /// Samples the centroids stand for (`merged_weight` once nothing is left
+    /// in the tail).
+    weight: i64,
+    min: f64,
+    max: f64,
+}
+
+impl Centroids<'_> {
+    /// `td_quantiles` for fractions that do not descend. The pass over the
+    /// centroids resumes where the fraction before left off.
+    fn quantiles(&self, quantiles: &[f64], values: &mut Vec<f64>) {
+        match self.means {
+            [] => values.extend(quantiles.iter().map(|_| f64::NAN)),
+            // With one centroid, every fraction of the samples lies at it.
+            [only] => values.extend(quantiles.iter().map(|quantile| {
+                if *quantile < 0.0 || *quantile > 1.0 {
+                    f64::NAN
+                } else {
+                    *only
+                }
+            })),
+            _ => {
+                let left_weight = self.weights[0] as f64;
+                let mut weight_so_far = left_weight / 2.0;
+                let mut node = 0;
+                for quantile in quantiles {
+                    // The position among the samples if they were sorted.
+                    let index = quantile * self.weight as f64;
+                    values.push(self.value_at(index, left_weight, &mut weight_so_far, &mut node));
+                }
+            }
+        }
+    }
+
+    /// `td_internal_iterate_centroids_to_index`: the value at a position
+    /// among the sorted samples, for at least two centroids. `weight_so_far`
+    /// is the weight up to the middle of centroid `node`; both move forward
+    /// to the pair of centroids the position lies between.
+    ///
+    /// A centroid of weight 1 is a sample at exactly its mean, so there is no
+    /// interpolating within half a sample of it. The smallest and the largest
+    /// sample are known exactly as well, which the outermost centroids use.
+    fn value_at(
+        &self,
+        index: f64,
+        left_weight: f64,
+        weight_so_far: &mut f64,
+        node: &mut usize,
+    ) -> f64 {
+        let last = self.means.len() - 1;
+        let weight = self.weight as f64;
+        if left_weight > 1.0 && index < left_weight / 2.0 {
+            return self.min
+                + (index - 1.0) / (left_weight / 2.0 - 1.0) * (self.means[0] - self.min);
+        }
+        if index > self.weight.wrapping_sub(1) as f64 {
+            return self.max;
+        }
+        let right_weight = self.weights[last] as f64;
+        let right_mean = self.means[last];
+        if right_weight > 1.0 && weight - index <= right_weight / 2.0 {
+            return self.max
+                - (weight - index - 1.0) / (right_weight / 2.0 - 1.0) * (self.max - right_mean);
+        }
+
+        while *node < last {
+            let node_weight = self.weights[*node] as f64;
+            let next_weight = self.weights[*node + 1] as f64;
+            let node_mean = self.means[*node];
+            let next_mean = self.means[*node + 1];
+            // The weight between the middles of the two centroids.
+            let between = (node_weight + next_weight) / 2.0;
+            if *weight_so_far + between > index {
+                let mut left_unit = 0.0;
+                if node_weight == 1.0 {
+                    if index - *weight_so_far < 0.5 {
+                        return node_mean;
+                    }
+                    left_unit = 0.5;
+                }
+                let mut right_unit = 0.0;
+                if next_weight == 1.0 {
+                    if *weight_so_far + between - index <= 0.5 {
+                        return next_mean;
+                    }
+                    right_unit = 0.5;
+                }
+                let to_node = index - *weight_so_far - left_unit;
+                let to_next = *weight_so_far + between - index - right_unit;
+                return weighted_average(node_mean, to_next, next_mean, to_node);
+            }
+            *weight_so_far += between;
+            *node += 1;
+        }
+
+        // Past the middle of the last centroid: towards the largest sample.
+        let beyond = index - weight - right_weight / 2.0;
+        weighted_average(right_mean, beyond, self.max, right_weight / 2.0 - beyond)
+    }
+}
+
+/// `weighted_average` of `t-digest-c`: the mean of two values by their
+/// weights, kept between the two. The comparisons are written as the C macros
+/// have them, which decides what a NaN turns into.
+fn weighted_average(x1: f64, w1: f64, x2: f64, w2: f64) -> f64 {
+    let (x1, w1, x2, w2) = if x1 <= x2 {
+        (x1, w1, x2, w2)
+    } else {
+        (x2, w2, x1, w1)
+    };
+    let mean = (x1 * w1 + x2 * w2) / (w1 + w2);
+    let capped = if mean < x2 { mean } else { x2 };
+    if x1 > capped { x1 } else { capped }
 }
 
 /// Cannot overflow for a compression up to `TDIGEST_MAX_COMPRESSION`.
@@ -288,6 +561,56 @@ fn merge_sorted(
         }
     }
     current + 1
+}
+
+/// Orders the nodes by mean exactly as `td_qsort` does.
+///
+/// Where `td_qsort` leaves nodes of equal mean depends on the steps it takes,
+/// and that order matters to the merge that follows whenever such nodes
+/// differ. When they do not, every correct sort gives the same arrays. So the
+/// nodes are first sorted the fast way; if no two nodes of equal mean differ
+/// in any bit, that is the answer. Otherwise the arrays, untouched until
+/// then, go through the port of `td_qsort` below. Both ways end in the same
+/// arrays, so which one ran is a matter of speed alone.
+///
+/// Samples with many distinct values take the fast way. Its sort avoids the
+/// unpredictable branches of the C sorter, which dominate a compression.
+fn sort_nodes(means: &mut [f64], weights: &mut [i64]) {
+    let fast = FAST_SORT_NODES.contains(&means.len()) && sort_if_unambiguous(means, weights);
+    if !fast {
+        NodeSorter { means, weights }.sort();
+    }
+}
+
+/// Node counts the fast sort is tried for. Below, `td_qsort` is an insertion
+/// sort or close to one, and copying the nodes costs more than it saves.
+/// Above, the copy of the nodes that the fast sort works on would itself be
+/// large; the C sorter works in place.
+const FAST_SORT_NODES: std::ops::RangeInclusive<usize> = 24..=1 << 16;
+
+/// Sorts the nodes if the result cannot depend on the sorting algorithm, and
+/// says whether it did. Otherwise the arrays are left as they were.
+///
+/// The result is independent of the algorithm when all nodes of equal mean
+/// are the same in every bit, weight included: then sorted arrays can differ
+/// only by exchanging identical nodes. Zero and negative zero are equal means
+/// with different bits. A NaN mean has no order at all, so it rules the fast
+/// way out as well.
+fn sort_if_unambiguous(means: &mut [f64], weights: &mut [i64]) -> bool {
+    let mut nodes: Vec<(f64, i64)> = means.iter().copied().zip(weights.iter().copied()).collect();
+    nodes.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let unambiguous = nodes.windows(2).all(|pair| {
+        let ((mean, weight), (next_mean, next_weight)) = (pair[0], pair[1]);
+        mean < next_mean
+            || (mean.to_bits() == next_mean.to_bits() && weight == next_weight && !mean.is_nan())
+    });
+    if unambiguous {
+        for (at, (mean, weight)) in nodes.into_iter().enumerate() {
+            means[at] = mean;
+            weights[at] = weight;
+        }
+    }
+    unambiguous
 }
 
 /// `td_qsort`: an introsort over the two node arrays, ordered by mean with the
@@ -497,6 +820,7 @@ impl TryFrom<UncheckedTDigest> for TDigest {
             unmerged_weight: raw.unmerged_weight,
             means: raw.means,
             weights: raw.weights,
+            view: ViewCache::default(),
         })
     }
 }
@@ -518,6 +842,7 @@ mod tests {
             unmerged_weight: 1,
             means: vec![-1.25, 8.0, 40.0],
             weights: vec![3, 4, 1],
+            view: ViewCache::default(),
         }
     }
 
@@ -1076,5 +1401,452 @@ mod tests {
                 assert_eq!(encoded(replica), encoded(&whole), "{kind}");
             }
         }
+    }
+
+    /// Fractions out of order, with repeats, both ends and values next to
+    /// them: several ascending runs for one query.
+    const ASKED: [f64; 21] = [
+        0.5,
+        0.0,
+        0.001,
+        0.01,
+        0.1,
+        0.25,
+        0.5,
+        0.5,
+        0.75,
+        0.9,
+        0.99,
+        0.999,
+        1.0,
+        0.3,
+        0.2,
+        0.2,
+        0.95,
+        1.0,
+        0.0,
+        1e-9,
+        0.999999999,
+    ];
+
+    /// The bits of query results, with every NaN counted as the same value.
+    fn bits(values: &[f64]) -> Vec<u64> {
+        let canonical = |value: &f64| {
+            if value.is_nan() {
+                0x7FF8_0000_0000_0000
+            } else {
+                value.to_bits()
+            }
+        };
+        values.iter().map(canonical).collect()
+    }
+
+    fn checksum_of(values: &[f64]) -> u64 {
+        let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+        for byte in bits(values).iter().flat_map(|word| word.to_le_bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01B3);
+        }
+        hash
+    }
+
+    /// What `t-digest-c` answers for `ASKED` on the digests of
+    /// `digests_match_a_reference_model_of_t_digest_c`, from the same
+    /// transliteration: `td_quantiles`, called once per ascending run as
+    /// TDIGEST.QUANTILE does. That model compresses the digest it reads; the
+    /// digests here keep their tail and must answer the same.
+    #[test]
+    fn quantiles_match_a_reference_model_of_t_digest_c() {
+        let expected: [(&str, u32, usize, u64); 32] = [
+            ("uniform", 1, 3_000, 0x3e73_1975_fbc2_f80b),
+            ("uniform", 5, 5_000, 0x184d_882d_152f_7b0f),
+            ("uniform", 100, 30_000, 0x32cb_46c9_72be_c4d1),
+            ("uniform", 1000, 60_000, 0xc986_977a_c05b_996d),
+            ("ties", 1, 3_000, 0x606d_b88f_8be9_8955),
+            ("ties", 5, 5_000, 0x8a8e_585d_cc32_8cc2),
+            ("ties", 100, 30_000, 0xa20c_0fbe_d660_0838),
+            ("ties", 1000, 60_000, 0x6b70_2241_3e46_2c3c),
+            ("mixed", 1, 3_000, 0xdf6d_6f0d_eed3_1026),
+            ("mixed", 5, 5_000, 0x3ad6_031e_7dbd_3712),
+            ("mixed", 100, 30_000, 0x8edc_be4a_5868_5e0f),
+            ("mixed", 1000, 60_000, 0xc2d9_99d5_1ed5_c9d2),
+            ("extreme", 1, 3_000, 0xb645_4650_4e92_1911),
+            ("extreme", 5, 5_000, 0xf3ef_3706_0913_2269),
+            ("extreme", 100, 30_000, 0xc19e_3918_4e11_6017),
+            ("extreme", 1000, 60_000, 0x06a4_5648_f7ae_8f0b),
+            ("ascending", 1, 3_000, 0xbc19_07e2_6c9e_f41f),
+            ("ascending", 5, 5_000, 0xa4f3_5264_bda9_c408),
+            ("ascending", 100, 30_000, 0x3b93_caed_ad4c_441b),
+            ("ascending", 1000, 60_000, 0x2914_4435_7099_361f),
+            ("descending", 1, 3_000, 0x4ac7_dbd3_c377_a378),
+            ("descending", 5, 5_000, 0x4a71_46e7_0824_8061),
+            ("descending", 100, 30_000, 0x7cc3_46ea_0f0d_ef3d),
+            ("descending", 1000, 60_000, 0x242f_226a_7446_324a),
+            ("constant", 1, 3_000, 0x3d9c_918f_e16f_f1b8),
+            ("constant", 5, 5_000, 0x3d9c_918f_e16f_f1b8),
+            ("constant", 100, 30_000, 0x3d9c_918f_e16f_f1b8),
+            ("constant", 1000, 60_000, 0x3d9c_918f_e16f_f1b8),
+            ("sawtooth", 1, 3_000, 0x99ad_3642_e7ab_8199),
+            ("sawtooth", 5, 5_000, 0x4834_9a9b_ab08_7dd6),
+            ("sawtooth", 100, 30_000, 0x500f_37b0_06f1_d147),
+            ("sawtooth", 1000, 60_000, 0x86ca_c4fb_5b4f_8cbc),
+        ];
+        for (kind, compression, count, sum) in expected {
+            let digest = filled_with(kind, compression, count);
+            let before = encoded(&digest);
+            assert_eq!(
+                checksum_of(&digest.quantiles(&ASKED)),
+                sum,
+                "{kind}, compression {compression}"
+            );
+            assert_eq!(
+                encoded(&digest),
+                before,
+                "{kind}, compression {compression}"
+            );
+        }
+    }
+
+    fn digest_of(compression: u32, samples: &[f64]) -> TDigest {
+        let mut digest = TDigest::new(compression).unwrap();
+        for sample in samples {
+            digest.add(*sample).unwrap();
+        }
+        digest
+    }
+
+    #[test]
+    fn quantiles_of_the_example_in_the_redis_documentation() {
+        // TDIGEST.CREATE t COMPRESSION 1000, TDIGEST.ADD t 1 2 2 3 3 3 4 4 4 4
+        // 5 5 5 5 5, then TDIGEST.QUANTILE t 0 0.1 ... 1 as redis.io shows it.
+        let samples = [
+            1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+        ];
+        let digest = digest_of(1000, &samples);
+        assert_eq!(
+            digest.quantiles(&[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]),
+            [1.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn quantiles_of_the_digest_in_the_redisbloom_tests() {
+        // `test_tdigest_quantile`: compression 500 and x * 0.01 for x in
+        // 1..=9999. It expects the extremes exactly and 1, 50, 95 and 99 to
+        // within 0.01; the exact values are those of the reference model.
+        let samples: Vec<f64> = (1..10_000).map(|x| f64::from(x) * 0.01).collect();
+        let digest = digest_of(500, &samples);
+        assert_eq!(
+            digest.quantiles(&[0.0, 1.0, 0.01, 0.5, 0.95, 0.99]),
+            [
+                0.01,
+                99.99000000000001,
+                1.0049000000000001,
+                50.000000000000085,
+                94.99549999999988,
+                98.99509999999998
+            ]
+        );
+        assert_eq!((digest.min, digest.max), (0.01, 99.99000000000001));
+        // The fractions come back in the order asked, not sorted.
+        assert_eq!(
+            digest.quantiles(&[0.95, 0.99, 0.01, 0.5]),
+            [
+                94.99549999999988,
+                98.99509999999998,
+                1.0049000000000001,
+                50.000000000000085
+            ]
+        );
+    }
+
+    #[test]
+    fn quantiles_of_digests_with_few_samples() {
+        // An empty digest has no value to give.
+        let empty = TDigest::new(100).unwrap();
+        assert!(
+            empty
+                .quantiles(&[0.0, 0.5, 1.0])
+                .iter()
+                .all(|value| value.is_nan())
+        );
+        assert_eq!(empty.quantiles(&[]), [0.0; 0]);
+        assert!(empty.view.0.get().is_none());
+
+        // One sample is every quantile (RedisBloom issue 870 replied NaN).
+        let single = digest_of(100, &[123.0]);
+        assert_eq!(single.quantiles(&[0.0, 0.5, 0.9, 1.0]), [123.0; 4]);
+
+        // Single samples are not interpolated between: a fraction lands on
+        // one of them.
+        let two = digest_of(100, &[123.0, -7.0]);
+        assert_eq!(
+            two.quantiles(&[0.0, 0.25, 0.5, 0.75, 1.0]),
+            [-7.0, -7.0, 123.0, 123.0, 123.0]
+        );
+        let four = digest_of(100, &[40.0, 10.0, 30.0, 20.0]);
+        assert_eq!(
+            four.quantiles(&[0.0, 0.1, 0.25, 0.3, 0.5, 0.6, 0.75, 0.9, 1.0]),
+            [10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 40.0, 40.0, 40.0]
+        );
+    }
+
+    #[test]
+    fn a_query_leaves_the_digest_as_it_is() {
+        let mut queried = filled_with("mixed", 100, 4_000);
+        let untouched = queried.clone();
+        assert!(queried.has_tail());
+        let (nodes, compressions) = (queried.node_count(), queried.total_compressions());
+
+        let median = queried.quantiles(&[0.5]);
+        assert_eq!(queried.quantiles(&[0.5]), median);
+        // Still the same nodes, tail and counters, bit for bit.
+        assert!(queried.has_tail());
+        assert_eq!(queried.node_count(), nodes);
+        assert_eq!(queried.total_compressions(), compressions);
+        assert_eq!(encoded(&queried), encoded(&untouched));
+
+        // The answer is the one `t-digest-c` gives, which compresses first.
+        let mut compressed = untouched.clone();
+        compressed.compress();
+        assert!(!compressed.has_tail());
+        assert_eq!(bits(&compressed.quantiles(&[0.5])), bits(&median));
+        assert_ne!(encoded(&compressed), encoded(&untouched));
+
+        // So a replica that served queries and one that did not go on to
+        // build the same digest from the same samples.
+        let mut silent = untouched;
+        let mut rng = Rng(99);
+        for round in 0..3_000 {
+            let value = rng.unit() * 10.0;
+            queried.add(value).unwrap();
+            silent.add(value).unwrap();
+            if round % 7 == 0 {
+                queried.quantiles(&ASKED);
+            }
+        }
+        assert!(queried.total_compressions() > compressions + 3);
+        assert_eq!(encoded(&queried), encoded(&silent));
+    }
+
+    #[test]
+    fn queries_between_two_writes_share_one_view() {
+        let mut digest = filled_with("uniform", 100, 4_000);
+        assert!(digest.has_tail());
+        assert!(digest.view.0.get().is_none());
+        let nodes = digest.estimated_heap_usage();
+
+        // The first query builds the view; the following ones read it.
+        let answers = digest.quantiles(&ASKED);
+        let view = digest.view.0.get().unwrap();
+        let built: *const MergedView = &**view;
+        assert_eq!(digest.quantiles(&ASKED), answers);
+        assert!(std::ptr::eq(&**digest.view.0.get().unwrap(), built));
+
+        // It holds the merged centroids only, fewer than the nodes, in arrays
+        // just large enough, and MEMORY USAGE counts them.
+        let centroids = view.means.len();
+        assert!(centroids < digest.node_count(), "{centroids}");
+        assert_eq!(view.weights.len(), centroids);
+        assert_eq!(view.means.capacity(), centroids);
+        assert_eq!(view.weights.capacity(), centroids);
+        assert_eq!(view.weights.iter().sum::<i64>(), 4_000);
+        assert_eq!(view.weight, 4_000);
+        assert_eq!(
+            digest.estimated_heap_usage(),
+            nodes + size_of::<MergedView>() + centroids * 16
+        );
+
+        // The view is local: it does not make digests differ, a copy starts
+        // without one and a snapshot does not carry it.
+        let copy = digest.clone();
+        assert!(copy.view.0.get().is_none());
+        assert_eq!(copy, digest);
+        assert_eq!(encoded(&copy), encoded(&digest));
+        assert_eq!(copy.estimated_heap_usage(), copy.node_count() * 16);
+        assert_eq!(bits(&copy.quantiles(&ASKED)), bits(&answers));
+
+        // A write drops it, and the next query answers for the new samples.
+        digest.add(1e9).unwrap();
+        assert!(digest.view.0.get().is_none());
+        assert_eq!(digest.quantiles(&[1.0]), [1e9]);
+        assert_ne!(bits(&digest.quantiles(&ASKED)), bits(&answers));
+
+        // A refused sample changed nothing, so the view stays.
+        assert_eq!(digest.add(f64::NAN), Err(TDigestError::NotFinite));
+        assert!(digest.view.0.get().is_some());
+
+        // Without a tail the nodes are the centroids and no view is built.
+        digest.compress();
+        assert!(digest.view.0.get().is_none());
+        let merged = digest.quantiles(&ASKED);
+        assert!(digest.view.0.get().is_none());
+        assert_eq!(digest.estimated_heap_usage(), digest.means.capacity() * 16);
+        assert_eq!(merged.len(), ASKED.len());
+    }
+
+    #[test]
+    fn queries_and_writes_in_any_order_answer_like_a_digest_never_queried() {
+        for (kind, compression) in [("ties", 1), ("mixed", 5), ("uniform", 100), ("extreme", 5)] {
+            let seed = 0x9E37_79B9_7F4A_7C15 ^ (u64::from(compression) * 0x100_0000_01B3);
+            let mut rng = Rng(seed ^ kind.len() as u64);
+            let mut pattern = Rng(compression.into());
+            let mut queried = TDigest::new(compression).unwrap();
+            let mut samples = Vec::new();
+            for at in 0..600 {
+                let value = sample(kind, &mut rng, at, 600);
+                samples.push(value);
+                queried.add(value).unwrap();
+                // Sometimes no query between two writes, sometimes several.
+                for _ in 0..pattern.next() % 3 {
+                    let fresh = digest_of(compression, &samples);
+                    assert_eq!(
+                        bits(&queried.quantiles(&ASKED)),
+                        bits(&fresh.quantiles(&ASKED)),
+                        "{kind} after {} samples",
+                        samples.len()
+                    );
+                }
+            }
+            assert_eq!(
+                encoded(&queried),
+                encoded(&digest_of(compression, &samples)),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_ascending_run_of_fractions_is_answered_on_its_own() {
+        let digest = filled_with("sawtooth", 100, 5_000);
+        let alone: Vec<f64> = ASKED
+            .iter()
+            .flat_map(|quantile| digest.quantiles(&[*quantile]))
+            .collect();
+        assert_eq!(bits(&digest.quantiles(&ASKED)), bits(&alone));
+
+        let mut ascending = ASKED;
+        ascending.sort_by(f64::total_cmp);
+        let mut descending = ascending;
+        descending.reverse();
+        let up = digest.quantiles(&ascending);
+        let mut down = digest.quantiles(&descending);
+        down.reverse();
+        assert_eq!(bits(&up), bits(&down));
+        assert!(up.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!((up[0], up[up.len() - 1]), (digest.min, digest.max));
+    }
+
+    /// Sorts the nodes the fast way and by the port of the C sorter, checks
+    /// that `sort_nodes` gives what the port gives, and says whether the fast
+    /// way was taken.
+    fn fast_sort_agrees(means: &[f64], weights: &[i64]) -> bool {
+        let node_bits = |means: &[f64], weights: &[i64]| -> Vec<(u64, i64)> {
+            let means = means.iter().map(|mean| mean.to_bits());
+            means.zip(weights.iter().copied()).collect()
+        };
+        let (mut exact_means, mut exact_weights) = (means.to_vec(), weights.to_vec());
+        NodeSorter {
+            means: &mut exact_means,
+            weights: &mut exact_weights,
+        }
+        .sort();
+        let exact = node_bits(&exact_means, &exact_weights);
+
+        let (mut fast_means, mut fast_weights) = (means.to_vec(), weights.to_vec());
+        let taken = sort_if_unambiguous(&mut fast_means, &mut fast_weights);
+        let fast = node_bits(&fast_means, &fast_weights);
+        if taken {
+            assert_eq!(fast, exact, "{means:?} {weights:?}");
+        } else {
+            // Refused: the arrays are as they were, for the port to sort.
+            assert_eq!(fast, node_bits(means, weights));
+        }
+
+        let (mut sorted_means, mut sorted_weights) = (means.to_vec(), weights.to_vec());
+        sort_nodes(&mut sorted_means, &mut sorted_weights);
+        assert_eq!(node_bits(&sorted_means, &sorted_weights), exact);
+        taken
+    }
+
+    #[test]
+    fn the_fast_sort_is_taken_only_where_it_cannot_change_the_result() {
+        let ones = [1_i64; 40];
+        let descending: Vec<f64> = (0..40).rev().map(f64::from).collect();
+        // Distinct means, and infinities among them: one possible order.
+        assert!(fast_sort_agrees(&descending, &ones));
+        let mut with_infinities = descending.clone();
+        with_infinities[3] = f64::INFINITY;
+        with_infinities[17] = f64::NEG_INFINITY;
+        assert!(fast_sort_agrees(&with_infinities, &ones));
+
+        // Equal means are fine as long as their nodes are the same.
+        let pairs: Vec<f64> = (0..40).map(|at| f64::from(at % 5)).collect();
+        assert!(fast_sort_agrees(&pairs, &ones));
+        let weights_by_mean: Vec<i64> = (0..40).map(|at| at % 5 + 1).collect();
+        assert!(fast_sort_agrees(&pairs, &weights_by_mean));
+
+        // Equal means with different weights: the order the C sorter leaves
+        // them in is the only right one.
+        let mut one_heavier = ones;
+        one_heavier[11] = 2;
+        assert!(!fast_sort_agrees(&pairs, &one_heavier));
+        // Zero and negative zero are equal means and different nodes.
+        let mut zeros = descending.clone();
+        zeros[5] = 0.0;
+        zeros[6] = -0.0;
+        zeros[39] = 100.0;
+        assert!(!fast_sort_agrees(&zeros, &ones));
+        zeros[6] = 0.0;
+        assert!(fast_sort_agrees(&zeros, &ones));
+        // A NaN has no place in any order, alone or repeated.
+        let mut with_nan = descending.clone();
+        with_nan[20] = f64::NAN;
+        assert!(!fast_sort_agrees(&with_nan, &ones));
+        assert!(!fast_sort_agrees(&[f64::NAN; 40], &ones));
+        assert!(!fast_sort_agrees(&[-f64::NAN; 40], &ones));
+
+        // Outside the range of node counts the fast sort is not tried, and
+        // `sort_nodes` is the port alone.
+        for nodes in [0, 1, 2, 23, 24, 25] {
+            let means: Vec<f64> = (0..nodes).rev().map(f64::from).collect();
+            let mut sorted = means.clone();
+            let mut weights: Vec<i64> = (0..nodes).map(i64::from).collect();
+            sort_nodes(&mut sorted, &mut weights);
+            assert!(sorted.windows(2).all(|pair| pair[0] < pair[1]), "{nodes}");
+            assert!(weights.windows(2).all(|pair| pair[0] > pair[1]), "{nodes}");
+        }
+
+        // Random nodes of every kind at once: few or many distinct means,
+        // equal or different weights, zeros of both signs.
+        let mut rng = Rng(2027);
+        let (mut taken, mut refused) = (0, 0);
+        for round in 0..2_000 {
+            let nodes = 24 + (rng.next() % 300) as usize;
+            let distinct = [3, 40, 1_000_000][round % 3];
+            let heavy = [0, 1, 50][round / 3 % 3];
+            let means: Vec<f64> = (0..nodes)
+                .map(|_| {
+                    let mean = (rng.next() % distinct) as f64 - 1.0;
+                    if mean == 0.0 && rng.next() % 2 == 0 {
+                        -0.0
+                    } else {
+                        mean
+                    }
+                })
+                .collect();
+            let weights: Vec<i64> = (0..nodes)
+                .map(|_| if rng.next() % 100 < heavy { 2 } else { 1 })
+                .collect();
+            if fast_sort_agrees(&means, &weights) {
+                taken += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(
+            taken > 100 && refused > 100,
+            "{taken} taken, {refused} refused"
+        );
     }
 }
