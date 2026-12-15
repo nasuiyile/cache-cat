@@ -13,6 +13,7 @@ use crate::protocol::set::sunionstore::SUnionStoreReq;
 use crate::protocol::string::getset::GetSetParams;
 use crate::protocol::string::mset::MsetParams;
 use crate::protocol::string::pfmerge::PFMergeReq;
+use crate::protocol::tdigest::tdigest_merge::TDigestMergeReq;
 use crate::protocol::string::set::SetParams;
 use crate::protocol::string::setex::SetExParams;
 use crate::protocol::string::setnx::SetNxParams;
@@ -97,6 +98,7 @@ pub enum RedisOperation {
     RedisGeoRadiusStore(GeoRadiusStoreReq),
     /// Boxed so that its three keys do not enlarge every other request.
     RedisGeoRadiusByMemberStore(Box<GeoRadiusByMemberStoreReq>),
+    RedisTDigestMerge(TDigestMergeReq),
     /// Local MULTI placeholder; EXEC must resolve the script before replication.
     #[serde(skip)]
     RedisEvalSha {
@@ -256,6 +258,9 @@ impl fmt::Display for Request {
                 }
                 RedisOperation::RedisGeoRadiusByMemberStore(req) => {
                     write!(f, "RedisGeoRadiusByMemberStore: {}", req)
+                }
+                RedisOperation::RedisTDigestMerge(req) => {
+                    write!(f, "RedisTDigestMerge: {}", req)
                 }
                 RedisOperation::RedisPFMerge(req) => write!(f, "RedisPFMerge: {}", req),
                 RedisOperation::RedisEval(req) => write!(f, "RedisEval: {}", req),

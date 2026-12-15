@@ -2,6 +2,7 @@ use crate::error::{CacheCatError, ProtocolError};
 use crate::mocha::{EntrySnapshot, ExpirePolicy, MochaOperation};
 use crate::protocol::command::{Client, Command};
 use crate::protocol::raft_command::RaftCommand;
+use crate::protocol::tdigest::{ALLOCATION_FAILED, CompressionError, is_option, parse_compression};
 use crate::raft::network::redis_server::RedisServer;
 use crate::raft::types::core::mocha::cas::ComputeCommand;
 use crate::raft::types::core::mocha::core::MyValue;
@@ -22,56 +23,16 @@ use std::sync::Arc;
 /// The reply when the key already holds a t-digest.
 const KEY_EXISTS: &str = "ERR T-Digest: key already exists";
 
-/// RedisBloom sends this when `td_init` gives no digest, whether the
-/// compression is beyond what `t-digest-c` accepts or the allocation failed.
-/// Only the first can happen here.
-const ALLOCATION_FAILED: &str = "ERR T-Digest: allocation failed";
-
-/// What is wrong with the `COMPRESSION compression` arguments, in the order
-/// `TDigestSketch_Create` finds it.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompressionError {
-    /// Neither of the two arguments spells COMPRESSION.
-    WrongKeyword,
-    /// The value is not an integer.
-    Unparsable,
-    /// The value is zero or negative.
-    NotPositive,
-    /// The value is above `TDIGEST_MAX_COMPRESSION`.
-    TooLarge,
-}
-
-impl CompressionError {
-    fn message(self) -> &'static str {
-        match self {
-            Self::WrongKeyword => "ERR T-Digest: wrong keyword",
-            Self::Unparsable => "ERR T-Digest: error parsing compression parameter",
-            Self::NotPositive => {
-                "ERR T-Digest: compression parameter needs to be a positive integer"
-            }
-            Self::TooLarge => ALLOCATION_FAILED,
-        }
-    }
-}
-
-/// The two arguments after the key. `RMUtil_ArgIndex` only tells RedisBloom
+/// The two arguments after the key, checked in the order
+/// `TDigestSketch_Create` checks them. `RMUtil_ArgIndex` only tells RedisBloom
 /// that one of them spells COMPRESSION, in any case; the value is read from
 /// the second one wherever the name stands. So `100 COMPRESSION` has the
 /// keyword and a value that does not parse.
 fn resolve_compression(first: &Value, second: &Value) -> Result<u32, CompressionError> {
-    let is_keyword = |arg: &Value| {
-        arg.string_bytes_clone()
-            .is_some_and(|arg| arg.eq_ignore_ascii_case(b"COMPRESSION"))
-    };
-    if !is_keyword(first) && !is_keyword(second) {
+    if !is_option(first, b"COMPRESSION") && !is_option(second, b"COMPRESSION") {
         return Err(CompressionError::WrongKeyword);
     }
-    let compression = second
-        .parse_canonical_i64()
-        .ok_or(CompressionError::Unparsable)?;
-    if compression <= 0 {
-        return Err(CompressionError::NotPositive);
-    }
+    let compression = parse_compression(second)?;
     u32::try_from(compression)
         .ok()
         .filter(|compression| *compression <= TDIGEST_MAX_COMPRESSION)

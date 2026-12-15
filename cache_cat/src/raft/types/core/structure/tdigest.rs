@@ -52,8 +52,8 @@ pub const TDIGEST_MAX_COMPRESSION: u32 =
 pub enum TDigestError {
     /// The compression is zero or above `TDIGEST_MAX_COMPRESSION`.
     InvalidCompression,
-    /// A sample that is NaN or infinite. Such a mean has no place in the
-    /// order of the nodes.
+    /// A sample that is NaN or infinite, or a centroid whose mean has become
+    /// so. Such a mean has no place in the order of the nodes.
     NotFinite,
     /// The digest cannot count another sample, or a compression left no free
     /// node.
@@ -213,6 +213,26 @@ impl TDigest {
     /// compressed on the way all the same, which `total_compressions` shows.
     pub fn add(&mut self, value: f64) -> Result<(), TDigestError> {
         self.add_node(value, 1)
+    }
+
+    /// Adds everything `from` stands for (`td_merge`): each of its centroids
+    /// becomes a node of this digest, with its weight, in ascending order of
+    /// mean. This digest is compressed first if it has a tail.
+    ///
+    /// `t-digest-c` compresses `from` as well. Here `from` is left as it is
+    /// and read the way a query reads it, through the centroids a compression
+    /// would leave. Those are kept beside `from`, so merging a digest again
+    /// before it is next written to costs only the pass over them.
+    ///
+    /// An error stops at the centroid that was refused, and the ones before
+    /// it stay added.
+    pub fn merge(&mut self, from: &TDigest) -> Result<(), TDigestError> {
+        self.compress();
+        let centroids = from.centroids();
+        for (mean, weight) in centroids.means.iter().zip(centroids.weights) {
+            self.add_node(*mean, *weight)?;
+        }
+        Ok(())
     }
 
     fn add_node(&mut self, mean: f64, weight: i64) -> Result<(), TDigestError> {
@@ -1848,5 +1868,367 @@ mod tests {
             taken > 100 && refused > 100,
             "{taken} taken, {refused} refused"
         );
+    }
+
+    /// What TDIGEST.MERGE builds once its keys and options are settled: a new
+    /// digest that takes the existing destination first, unless it is
+    /// overridden, and then every source in order. `None` when a source is
+    /// refused. Without a compression, the destination keeps its own, and a
+    /// new or overridden one takes the largest among the sources.
+    fn merged(
+        existing: Option<&TDigest>,
+        sources: &[&TDigest],
+        compression: Option<u32>,
+        replace: bool,
+    ) -> Option<TDigest> {
+        let existing = existing.filter(|_| !replace);
+        let compression = compression.unwrap_or_else(|| match existing {
+            Some(existing) => existing.compression,
+            None => sources
+                .iter()
+                .map(|source| source.compression)
+                .max()
+                .unwrap(),
+        });
+        let mut digest = TDigest::new(compression).unwrap();
+        if let Some(existing) = existing {
+            let _ = digest.merge(existing);
+        }
+        for source in sources {
+            digest.merge(source).ok()?;
+        }
+        Some(digest)
+    }
+
+    /// The destinations `t-digest-c` builds, from the same transliteration:
+    /// `td_merge` as TDIGEST.MERGE calls it. Checksums of the digest and of
+    /// its answers for `ASKED`, then compression, merged nodes, all nodes,
+    /// compressions and samples.
+    ///
+    /// That model compresses every digest it merges from, as Redis does. The
+    /// sources here keep their tails and must give the same destination.
+    #[test]
+    fn merges_match_a_reference_model_of_t_digest_c() {
+        let fresh = filled_with;
+        let constant = fresh("constant", 1, 3_000);
+        let sawtooth = fresh("sawtooth", 100, 30_000);
+        let one = digest_of(100, &[7.5]);
+        let empty = |compression| TDigest::new(compression).unwrap();
+        let built = [
+            // Several sources into a new digest.
+            merged(
+                None,
+                &[
+                    &fresh("uniform", 100, 30_000),
+                    &fresh("ties", 100, 30_000),
+                    &fresh("mixed", 5, 5_000),
+                ],
+                None,
+                false,
+            ),
+            // A far smaller compression than the sources have: the
+            // destination compresses again and again as it takes them in.
+            merged(
+                None,
+                &[&fresh("uniform", 1000, 60_000), &sawtooth],
+                Some(5),
+                false,
+            ),
+            // The same digest three times, then two more.
+            merged(
+                None,
+                &[
+                    &constant,
+                    &constant,
+                    &constant,
+                    &fresh("ascending", 5, 5_000),
+                    &fresh("descending", 100, 30_000),
+                ],
+                Some(1000),
+                false,
+            ),
+            // Into an existing digest, which keeps its compression and is
+            // merged first.
+            merged(
+                Some(&fresh("mixed", 5, 5_000)),
+                &[&fresh("uniform", 100, 30_000), &fresh("ties", 1, 3_000)],
+                None,
+                false,
+            ),
+            // Overridden: nothing of the old destination is left.
+            merged(
+                Some(&fresh("mixed", 5, 5_000)),
+                &[&fresh("uniform", 100, 30_000), &fresh("ties", 1, 3_000)],
+                None,
+                true,
+            ),
+            // The destination among its own sources.
+            merged(
+                Some(&sawtooth),
+                &[&sawtooth, &fresh("ties", 5, 5_000), &sawtooth],
+                None,
+                false,
+            ),
+            // Sources that are empty or hold one sample.
+            merged(None, &[&empty(100), &one, &empty(300), &one], None, false),
+            merged(None, &[&empty(100), &empty(50)], None, false),
+        ];
+        let expected: [(&str, u64, u64, u32, u32, usize, u64, i64); 8] = [
+            (
+                "three",
+                0x12d0_01ad_b321_e002,
+                0x1e7e_855e_355e_f3d8,
+                100,
+                61,
+                73,
+                2,
+                65_000,
+            ),
+            (
+                "coarse",
+                0x104f_ac4f_fc08_ca50,
+                0x7e71_29b9_61d3_4e95,
+                5,
+                12,
+                31,
+                13,
+                90_000,
+            ),
+            (
+                "repeat",
+                0x278f_c267_ba4c_3d9b,
+                0x57c8_03ed_e3a6_d258,
+                1000,
+                23,
+                78,
+                4,
+                44_000,
+            ),
+            (
+                "existing",
+                0x5732_e018_9580_7ab5,
+                0x0150_93fc_1d13_b831,
+                5,
+                11,
+                18,
+                4,
+                38_000,
+            ),
+            (
+                "override",
+                0x51a7_c3a6_457d_cc09,
+                0xacf5_413a_4240_2c26,
+                100,
+                60,
+                67,
+                1,
+                33_000,
+            ),
+            (
+                "self",
+                0x4b3b_64f9_d932_ff94,
+                0xc128_9435_8254_1a0e,
+                100,
+                38,
+                84,
+                3,
+                95_000,
+            ),
+            (
+                "small",
+                0x306a_c913_c069_b7ac,
+                0x4121_e194_ea7c_3adb,
+                300,
+                1,
+                2,
+                1,
+                2,
+            ),
+            (
+                "empty",
+                0x47a3_7322_1acb_03b1,
+                0xa272_b65f_ab8c_0b20,
+                100,
+                0,
+                0,
+                0,
+                0,
+            ),
+        ];
+        for (digest, expected) in built.into_iter().zip(expected) {
+            let (name, sum, answers, compression, merged_nodes, nodes, compressions, samples) =
+                expected;
+            let digest = digest.unwrap();
+            assert_eq!(digest.compression(), compression, "{name}");
+            assert_eq!(digest.merged_nodes, merged_nodes, "{name}");
+            assert_eq!(digest.node_count(), nodes, "{name}");
+            assert_eq!(digest.total_compressions(), compressions, "{name}");
+            assert_eq!(digest.observations(), samples, "{name}");
+            assert_eq!(checksum(&digest), sum, "{name}");
+            assert_eq!(checksum_of(&digest.quantiles(&ASKED)), answers, "{name}");
+        }
+        // The sources are as they were, tails included.
+        assert!(sawtooth.has_tail() && constant.has_tail());
+        assert_eq!(encoded(&sawtooth), encoded(&fresh("sawtooth", 100, 30_000)));
+        assert_eq!(encoded(&constant), encoded(&fresh("constant", 1, 3_000)));
+    }
+
+    #[test]
+    fn merging_the_example_in_the_redis_documentation() {
+        // TDIGEST.ADD m1 10 20, TDIGEST.ADD m2 30 40, TDIGEST.MERGE m 2 m1 m2.
+        // redis.io reads it back with TDIGEST.BYRANK m 0 1 2 3: 10 20 30 40.
+        let (m1, m2) = (digest_of(100, &[10.0, 20.0]), digest_of(100, &[30.0, 40.0]));
+        let digest = merged(None, &[&m1, &m2], None, false).unwrap();
+        assert_eq!(digest.means, [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(digest.weights, [1, 1, 1, 1]);
+        assert_eq!((digest.min, digest.max), (10.0, 40.0));
+        // Taking the second source in compressed what the first had left.
+        assert_eq!((digest.merged_nodes, digest.total_compressions()), (2, 1));
+        assert_eq!((digest.merged_weight, digest.unmerged_weight), (2, 2));
+        assert_eq!(
+            digest.quantiles(&[0.0, 0.25, 0.5, 0.75, 1.0]),
+            [10.0, 20.0, 30.0, 40.0, 40.0]
+        );
+    }
+
+    #[test]
+    fn merging_the_digest_of_the_redisbloom_percentile_test() {
+        // `test_tdigest_merge_percentile`: the digest of the quantile test
+        // merged into a new one of the same compression answers as it did.
+        let samples: Vec<f64> = (1..10_000).map(|x| f64::from(x) * 0.01).collect();
+        let source = digest_of(500, &samples);
+        let digest = merged(None, &[&source], Some(500), false).unwrap();
+        let asked = [0.0, 1.0, 0.01, 0.5, 0.95, 0.99];
+        assert_eq!(
+            digest.quantiles(&asked),
+            [
+                0.01,
+                99.99000000000001,
+                1.0049000000000001,
+                50.000000000000085,
+                94.99549999999988,
+                98.99509999999998
+            ]
+        );
+        assert_eq!(digest.quantiles(&asked), source.quantiles(&asked));
+        assert_eq!(digest.observations(), 9_999);
+    }
+
+    #[test]
+    fn a_centroid_that_is_not_finite_is_refused_where_it_stands() {
+        // Samples near the largest doubles overflow the means of some
+        // centroids. `td_merge` gives up at the first of them and leaves what
+        // it had added before.
+        let expected = [
+            (1, 3_000, true, 0x0084_5326_448b_cc51, 1, 1),
+            (5, 5_000, true, 0x127d_03db_3a92_60d3, 3, 29),
+            (100, 30_000, false, 0x2b05_533e_298a_ce5f, 58, 30_000),
+        ];
+        for (compression, count, refused, sum, nodes, samples) in expected {
+            let source = filled_with("extreme", compression, count);
+            let before = encoded(&source);
+            let mut digest = TDigest::new(100).unwrap();
+            let result = digest.merge(&source);
+            assert_eq!(
+                result,
+                if refused {
+                    Err(TDigestError::NotFinite)
+                } else {
+                    Ok(())
+                },
+                "compression {compression}"
+            );
+            assert_eq!(checksum(&digest), sum, "compression {compression}");
+            assert_eq!(digest.node_count(), nodes, "compression {compression}");
+            assert_eq!(digest.observations(), samples, "compression {compression}");
+            assert_eq!(encoded(&source), before);
+        }
+    }
+
+    #[test]
+    fn merging_stops_when_the_samples_can_no_longer_be_counted() {
+        // `test_negative_tdigest_merge_crashes_recursive`: merge z 5 x y x y
+        // x, then z into itself five times over, again and again. Every round
+        // multiplies the samples by six until they exceed `i64::MAX`.
+        let x = digest_of(1000, &(1..=20).map(f64::from).collect::<Vec<_>>());
+        let y = digest_of(1000, &(101..=120).map(f64::from).collect::<Vec<_>>());
+        let mut z: Option<TDigest> = None;
+        let mut rounds = 0;
+        let last = loop {
+            let grown = merged(z.as_ref(), &[&x, &y, &x, &y, &x], None, false).unwrap();
+            match merged(Some(&grown), &[&grown; 5], None, false) {
+                Some(sixfold) => z = Some(sixfold),
+                None => break grown,
+            }
+            rounds += 1;
+        };
+        // The reference model gives up in the same round, on this digest.
+        // (Redis has compressed it by then: a merge compresses its sources
+        // even when it fails, and the weight of this one loses its last 20
+        // samples to rounding on the way. Here the failed merge leaves it.)
+        assert_eq!(rounds, 21);
+        assert_eq!(last.observations(), 2_632_434_076_845_342_740);
+        assert!(last.observations().checked_mul(6).is_none());
+        assert_eq!(checksum(&last), 0x2ab5_e382_e905_4762);
+        assert_eq!(checksum_of(&last.quantiles(&ASKED)), 0x59c2_a207_8aa3_e889);
+        assert_eq!((last.min, last.max), (1.0, 120.0));
+
+        // The merge that fails has taken some of the centroids already.
+        let mut partial = TDigest::new(1000).unwrap();
+        partial.merge(&last).unwrap();
+        for _ in 0..2 {
+            partial.merge(&last).unwrap();
+        }
+        assert_eq!(partial.merge(&last), Err(TDigestError::Overflow));
+        assert!(partial.observations() > last.observations() * 3);
+    }
+
+    #[test]
+    fn merging_leaves_the_source_as_it_is_and_reuses_its_centroids() {
+        let mut source = filled_with("mixed", 100, 4_000);
+        let untouched = source.clone();
+        assert!(source.has_tail() && source.view.0.get().is_none());
+
+        // The first merge builds the centroids of the source beside it.
+        let mut first = TDigest::new(100).unwrap();
+        first.merge(&source).unwrap();
+        let view: *const MergedView = &**source.view.0.get().unwrap();
+        assert_eq!(encoded(&source), encoded(&untouched));
+        assert!(source.has_tail());
+        assert_eq!(source.total_compressions(), untouched.total_compressions());
+
+        // Merging it again, or asking it, reads those same centroids.
+        let mut second = TDigest::new(100).unwrap();
+        second.merge(&source).unwrap();
+        source.quantiles(&ASKED);
+        assert!(std::ptr::eq(&**source.view.0.get().unwrap(), view));
+        assert_eq!(encoded(&second), encoded(&first));
+
+        // What was merged is the source as a compression would leave it, node
+        // for node, waiting in the tail of the destination.
+        let mut compressed = untouched.clone();
+        compressed.compress();
+        assert_eq!(first.means, compressed.means);
+        assert_eq!(first.weights, compressed.weights);
+        assert_eq!((first.merged_nodes, first.total_compressions()), (0, 0));
+        assert_eq!((first.min, first.max), (compressed.min, compressed.max));
+        assert_eq!(first.observations(), 4_000);
+
+        // A write to the source drops the centroids; the next merge sees the
+        // new sample.
+        source.add(1e9).unwrap();
+        assert!(source.view.0.get().is_none());
+        let mut third = TDigest::new(100).unwrap();
+        third.merge(&source).unwrap();
+        assert_eq!((third.max, third.observations()), (1e9, 4_001));
+
+        // A destination with a tail of its own is compressed before it takes
+        // anything in, and loses the centroids queries had built for it.
+        first.quantiles(&ASKED);
+        assert!(first.view.0.get().is_some());
+        first.merge(&untouched).unwrap();
+        assert!(first.view.0.get().is_none());
+        assert_eq!(first.total_compressions(), 1);
+        assert_eq!(first.observations(), 8_000);
     }
 }

@@ -3,7 +3,7 @@ use crate::mocha::{EntrySnapshot, MochaOperation};
 use crate::protocol::command::{Client, Command};
 use crate::protocol::common::float::parse_double;
 use crate::protocol::raft_command::RaftCommand;
-use crate::protocol::tdigest::KEY_NOT_FOUND;
+use crate::protocol::tdigest::{KEY_NOT_FOUND, OVERFLOW};
 use crate::raft::network::redis_server::RedisServer;
 use crate::raft::types::core::mocha::cas::ComputeCommand;
 use crate::raft::types::core::mocha::core::MyValue;
@@ -16,9 +16,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-
-/// RedisBloom sends this for every sample the digest itself refuses.
-const OVERFLOW: &str = "ERR T-Digest: overflow detected";
 
 /// What is wrong with the first sample that cannot be added.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

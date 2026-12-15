@@ -36,6 +36,11 @@ const OVERFLOW: &str = "-ERR T-Digest: overflow detected\r\n";
 const QUANTILE_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.quantile' command\r\n";
 const BAD_QUANTILE: &str = "-ERR T-Digest: error parsing quantile\r\n";
 const QUANTILE_RANGE: &str = "-ERR T-Digest: quantile should be in [0,1]\r\n";
+const MERGE_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.merge' command\r\n";
+const BAD_NUMKEYS: &str = "-ERR T-Digest: error parsing numkeys\r\n";
+const NUMKEYS_NOT_POSITIVE: &str = "-ERR T-Digest: numkeys needs to be a positive integer\r\n";
+const DESTINATION_ALLOCATION_FAILED: &str =
+    "-ERR T-Digest: allocation of destination digest failed\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -177,6 +182,43 @@ fn built(compression: u32, samples: &[f64]) -> TDigest {
         digest.add(*sample).unwrap();
     }
     digest
+}
+
+/// What TDIGEST.MERGE builds once its keys and options are settled: a new
+/// digest that takes the existing destination first, unless OVERRIDE drops
+/// it, and then every source in order. Without a compression, a destination
+/// that is kept passes its own on, and otherwise the largest among the
+/// sources is used.
+fn merged(
+    existing: Option<&TDigest>,
+    sources: &[&TDigest],
+    compression: Option<u32>,
+    replace: bool,
+) -> TDigest {
+    let existing = existing.filter(|_| !replace);
+    let compression = compression.unwrap_or_else(|| match existing {
+        Some(existing) => existing.compression(),
+        None => sources
+            .iter()
+            .map(|source| source.compression())
+            .max()
+            .unwrap(),
+    });
+    let mut digest = empty(compression);
+    if let Some(existing) = existing {
+        let _ = digest.merge(existing);
+    }
+    for source in sources {
+        digest.merge(source).unwrap();
+    }
+    digest
+}
+
+/// A copy of the digest stored at `key`, which must exist.
+fn stored(cache: &MyCache, key: &str) -> TDigest {
+    digest(cache, key)
+        .unwrap_or_else(|| panic!("{key} is missing"))
+        .1
 }
 
 /// The snapshot encoding of a digest. Unlike `==` it tells 0 from -0.
@@ -1585,5 +1627,880 @@ fn tdigest_quantile_never_observes_a_write_in_progress() {
     assert_eq!(
         quantiles(&cache, "t", &[0.0, 0.5, 1.0]),
         expected.quantiles(&[0.0, 0.5, 1.0])
+    );
+}
+
+#[test]
+fn tdigest_merge_builds_the_destination_and_leaves_the_sources_as_they_are() {
+    let cache = MyCache::new(2).unwrap();
+    // The example in the Redis documentation.
+    for (key, samples) in [("m1", ["10", "20"]), ("m2", ["30", "40"])] {
+        assert_eq!(text(run(&cache, &["TDIGEST.CREATE", key])), "+OK\r\n");
+        let args = ["TDIGEST.ADD", key, samples[0], samples[1]];
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    }
+    let sources = [stored(&cache, "m1"), stored(&cache, "m2")];
+    let reply = run(&cache, &["TDIGEST.MERGE", "m", "2", "m1", "m2"]);
+    assert_eq!(reply.encode_proto(2), b"+OK\r\n");
+    assert_eq!(reply.encode_proto(3), b"+OK\r\n");
+    assert_eq!(text(run(&cache, &["TYPE", "m"])), "+TDIS-TYPE\r\n");
+    let args = ["TDIGEST.QUANTILE", "m", "0", "0.25", "0.5", "0.75", "1"];
+    assert_eq!(
+        text(run(&cache, &args)),
+        doubles(&["10", "20", "30", "40", "40"])
+    );
+    let (ttl, destination) = digest(&cache, "m").unwrap();
+    assert_eq!(ttl, None);
+    assert_eq!(
+        bytes(&destination),
+        bytes(&merged(None, &[&sources[0], &sources[1]], None, false))
+    );
+    assert_eq!(
+        (destination.compression(), destination.observations()),
+        (100, 4)
+    );
+
+    // Redis has compressed both sources by now. Here they are as the log
+    // left them, two samples each still waiting in the tail.
+    for (key, before) in ["m1", "m2"].into_iter().zip(&sources) {
+        let after = stored(&cache, key);
+        assert_eq!(bytes(&after), bytes(before), "{key}");
+        assert_eq!((after.node_count(), after.total_compressions()), (2, 0));
+    }
+
+    // `test_tdigest_merge` of RedisBloom: the samples add up.
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "to"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "from"])), "+OK\r\n");
+    assert_eq!(
+        text(apply(&cache, add("from", &[1.0; 100]), 1, None)),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        text(apply(&cache, add("to", &[1.0; 1000]), 2, None)),
+        "+OK\r\n"
+    );
+    let before = [stored(&cache, "to"), stored(&cache, "from")];
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.MERGE", "to", "1", "from"])),
+        "+OK\r\n"
+    );
+    let to = stored(&cache, "to");
+    assert_eq!(to.observations(), 1100);
+    assert_eq!(
+        bytes(&to),
+        bytes(&merged(Some(&before[0]), &[&before[1]], None, false))
+    );
+    assert_eq!(bytes(&stored(&cache, "from")), bytes(&before[1]));
+
+    // And the compression it settles on, from the same test.
+    for (key, compression) in [("to-1", "55"), ("from-1", "100"), ("from-2", "200")] {
+        let args = ["TDIGEST.CREATE", key, "COMPRESSION", compression];
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    }
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.ADD", "from-1", "1"])),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        text(apply(&cache, add("from-2", &[1.0; 10]), 3, None)),
+        "+OK\r\n"
+    );
+    let shape = |key: &str| {
+        let digest = stored(&cache, key);
+        (digest.compression(), digest.observations())
+    };
+    // A new destination takes the largest compression among the sources.
+    let args = ["TDIGEST.MERGE", "new", "2", "from-1", "from-2"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(shape("new"), (200, 11));
+    // An existing one keeps its own.
+    let args = ["TDIGEST.MERGE", "to-1", "2", "from-1", "from-2"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(shape("to-1"), (55, 11));
+    // COMPRESSION decides for a new destination and for an existing one,
+    // which keeps its samples.
+    let args = [
+        "TDIGEST.MERGE",
+        "to-50",
+        "2",
+        "from-1",
+        "from-2",
+        "COMPRESSION",
+        "50",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(shape("to-50"), (50, 11));
+    let args = [
+        "TDIGEST.MERGE",
+        "to-50",
+        "2",
+        "from-1",
+        "from-2",
+        "compression",
+        "500",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(shape("to-50"), (500, 22));
+    // OVERRIDE drops what the destination held, its compression included.
+    let args = [
+        "TDIGEST.MERGE",
+        "to-50",
+        "2",
+        "from-1",
+        "from-2",
+        "OVERRIDE",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(shape("to-50"), (200, 11));
+    let args = [
+        "TDIGEST.MERGE",
+        "to-50",
+        "1",
+        "from-1",
+        "override",
+        "COMPRESSION",
+        "7",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(shape("to-50"), (7, 1));
+}
+
+#[test]
+fn tdigest_merge_looks_at_the_destination_then_the_arguments_then_the_sources() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["CF.ADD", "cuckoo", "a"])), ":1\r\n");
+    for key in ["t", "a", "b"] {
+        assert_eq!(text(run(&cache, &["TDIGEST.CREATE", key])), "+OK\r\n");
+        assert_eq!(
+            text(run(&cache, &["TDIGEST.ADD", key, "1", "2"])),
+            "+OK\r\n"
+        );
+    }
+    assert_eq!(text(run(&cache, &["PEXPIRE", "t", "100000"])), ":1\r\n");
+    let before = digest(&cache, "t");
+
+    // Only the argument count comes before the destination.
+    for key in ["t", "text", "none"] {
+        for args in [&["TDIGEST.MERGE", key][..], &["TDIGEST.MERGE", key, "1"]] {
+            assert_eq!(text(run(&cache, args)), MERGE_ARITY, "{args:?}");
+        }
+    }
+    // A destination of another type is refused whatever follows it. What is
+    // wrong with the arguments shows for a destination that is free or holds
+    // a digest.
+    let bad_arguments = [
+        (&["x", "a"][..], BAD_NUMKEYS),
+        (&["0", "a"], NUMKEYS_NOT_POSITIVE),
+        (&["-1", "a"], NUMKEYS_NOT_POSITIVE),
+        (&["2", "a"], MERGE_ARITY),
+        (&["1", "a", "extra-arg"], WRONG_KEYWORD),
+        (&["1", "a", "bad_keyword", "500"], WRONG_KEYWORD),
+        (&["1", "a", "COMPRESSION"], MERGE_ARITY),
+        (&["1", "a", "COMPRESSION", "a"], BAD_COMPRESSION),
+        (
+            &["1", "a", "COMPRESSION", "10000000000000000000"],
+            BAD_COMPRESSION,
+        ),
+        (&["1", "a", "COMPRESSION", "0"], NOT_POSITIVE),
+        // The arguments are judged before the sources are looked at.
+        (&["1", "none", "COMPRESSION", "0"], NOT_POSITIVE),
+        (&["x", "text"], BAD_NUMKEYS),
+    ];
+    for (arguments, reply) in bad_arguments {
+        for (key, expected) in [("t", reply), ("free", reply), ("text", WRONG_TYPE)] {
+            let args = [&["TDIGEST.MERGE", key][..], arguments].concat();
+            assert_eq!(text(run(&cache, &args)), expected, "{args:?}");
+        }
+    }
+
+    // Every source must hold a digest, and the first that does not decides.
+    let bad_sources = [
+        (&["1", "none"][..], KEY_NOT_FOUND),
+        (&["1", "text"], WRONG_TYPE),
+        (&["2", "a", "cuckoo"], WRONG_TYPE),
+        (&["3", "a", "none", "text"], KEY_NOT_FOUND),
+        (&["3", "a", "text", "none"], WRONG_TYPE),
+        (&["2", "none", "b", "OVERRIDE"], KEY_NOT_FOUND),
+        // A compression no digest can have is noticed after the sources.
+        (&["1", "none", "COMPRESSION", "357913940"], KEY_NOT_FOUND),
+        (
+            &["1", "a", "COMPRESSION", "357913940"],
+            DESTINATION_ALLOCATION_FAILED,
+        ),
+        (
+            &["2", "a", "b", "COMPRESSION", "9223372036854775807"],
+            DESTINATION_ALLOCATION_FAILED,
+        ),
+    ];
+    for (arguments, reply) in bad_sources {
+        for (key, expected) in [("t", reply), ("free", reply), ("text", WRONG_TYPE)] {
+            let args = [&["TDIGEST.MERGE", key][..], arguments].concat();
+            assert_eq!(text(run(&cache, &args)), expected, "{args:?}");
+        }
+    }
+    // A destination that does not exist cannot be its own source
+    // (`test_negative_tdigest_merge_crashes`).
+    let args = [
+        "TDIGEST.MERGE",
+        "z",
+        "5",
+        "z",
+        "z",
+        "z",
+        "z",
+        "z",
+        "COMPRESSION",
+        "3",
+    ];
+    assert_eq!(text(run(&cache, &args)), KEY_NOT_FOUND);
+
+    // Nothing was written by any of this.
+    assert_eq!(digest(&cache, "t"), before);
+    for key in ["free", "none", "z"] {
+        assert_eq!(digest(&cache, key), None, "{key}");
+    }
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+
+    // The largest compression a digest can have is accepted.
+    let args = [
+        "TDIGEST.MERGE",
+        "free",
+        "1",
+        "a",
+        "COMPRESSION",
+        "357913939",
+    ];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(stored(&cache, "free").compression(), 357_913_939);
+
+    // A source that has expired is a missing key.
+    assert_eq!(text(run(&cache, &["PEXPIRE", "b", "100000"])), ":1\r\n");
+    let expiry = digest(&cache, "b").unwrap().0.unwrap();
+    let merge = || command(&["TDIGEST.MERGE", "late", "2", "a", "b"]);
+    assert_eq!(text(apply(&cache, merge(), expiry - 1, None)), "+OK\r\n");
+    assert_eq!(stored(&cache, "late").observations(), 4);
+    assert_eq!(text(apply(&cache, merge(), expiry, None)), KEY_NOT_FOUND);
+    assert_eq!(stored(&cache, "late").observations(), 4);
+}
+
+#[test]
+fn tdigest_merge_replaces_the_destination_and_drops_its_ttl() {
+    let cache = MyCache::new(2).unwrap();
+    let samples = |from: u32, count: u32| -> Vec<f64> {
+        (from..from + count)
+            .map(|at| f64::from(at * 37 % 101))
+            .collect()
+    };
+    for (key, compression) in [("t", "5"), ("s", "20")] {
+        let args = ["TDIGEST.CREATE", key, "COMPRESSION", compression];
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    }
+    assert_eq!(
+        text(apply(&cache, add("t", &samples(0, 60)), 1, None)),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        text(apply(&cache, add("s", &samples(60, 150)), 2, None)),
+        "+OK\r\n"
+    );
+    for key in ["t", "s"] {
+        assert_eq!(text(run(&cache, &["PEXPIRE", key, "100000"])), ":1\r\n");
+    }
+    let (t, s) = (stored(&cache, "t"), stored(&cache, "s"));
+    let source_ttl = digest(&cache, "s").unwrap().0;
+    assert!(source_ttl.is_some());
+
+    // The destination is merged in first and keeps its compression, but the
+    // key is stored anew, without the TTL it had. The source keeps its own.
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.MERGE", "t", "1", "s"])),
+        "+OK\r\n"
+    );
+    let (ttl, first) = digest(&cache, "t").unwrap();
+    assert_eq!(ttl, None);
+    assert_eq!(bytes(&first), bytes(&merged(Some(&t), &[&s], None, false)));
+    assert_eq!((first.compression(), first.observations()), (5, 210));
+    assert_eq!(digest(&cache, "s"), Some((source_ttl, s.clone())));
+
+    // The destination among its own sources: taken in first, like every
+    // destination that is kept, and then once for each time it is named.
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.MERGE", "t", "3", "t", "s", "t"])),
+        "+OK\r\n"
+    );
+    let second = stored(&cache, "t");
+    assert_eq!(
+        bytes(&second),
+        bytes(&merged(Some(&first), &[&first, &s, &first], None, false))
+    );
+    assert_eq!(second.observations(), 3 * 210 + 150);
+
+    // With OVERRIDE it is one of the sources and nothing more.
+    assert_eq!(
+        text(run(
+            &cache,
+            &["TDIGEST.MERGE", "t", "2", "s", "t", "OVERRIDE"]
+        )),
+        "+OK\r\n"
+    );
+    let third = stored(&cache, "t");
+    assert_eq!(
+        bytes(&third),
+        bytes(&merged(None, &[&s, &second], None, false))
+    );
+    assert_eq!((third.compression(), third.observations()), (20, 150 + 780));
+
+    // A destination that has expired is a new one: nothing of it is merged
+    // in, and its compression does not count.
+    assert_eq!(
+        text(run(
+            &cache,
+            &["TDIGEST.CREATE", "brief", "COMPRESSION", "9"]
+        )),
+        "+OK\r\n"
+    );
+    assert_eq!(text(run(&cache, &["TDIGEST.ADD", "brief", "5"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["PEXPIRE", "brief", "50"])), ":1\r\n");
+    let expiry = digest(&cache, "brief").unwrap().0.unwrap();
+    let merge = command(&["TDIGEST.MERGE", "brief", "1", "s"]);
+    assert_eq!(text(apply(&cache, merge, expiry, None)), "+OK\r\n");
+    assert_eq!(
+        digest(&cache, "brief"),
+        Some((None, merged(None, &[&s], None, false)))
+    );
+    assert_eq!(stored(&cache, "brief").compression(), 20);
+}
+
+#[test]
+fn tdigest_merge_does_not_compress_what_later_writes_build_on() {
+    // Two replicas apply the same log, which merges from `a` and `b` again
+    // and again while they keep taking samples. `asked` also serves queries
+    // on every key in between. In Redis each merge would compress `a` and
+    // `b`; here they must go on as if they had never been merged from.
+    let quiet = MyCache::new(2).unwrap();
+    let asked = MyCache::new(2).unwrap();
+    let mut clock = 0;
+    let mut everywhere = |operation: Operation, expected: &str| {
+        clock += 1;
+        for cache in [&quiet, &asked] {
+            let reply = text(apply(cache, operation.clone(), clock, None));
+            assert_eq!(reply, expected, "operation {clock}");
+        }
+    };
+    for (key, compression) in [("a", "20"), ("b", "50")] {
+        let create = command(&["TDIGEST.CREATE", key, "COMPRESSION", compression]);
+        everywhere(create, "+OK\r\n");
+    }
+
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut destination: Option<TDigest> = None;
+    for round in 0..240_u32 {
+        let batch: Vec<f64> = (0..3)
+            .map(|at| f64::from((round * 3 + at) * 7919 % 409) / 4.0)
+            .collect();
+        a.extend_from_slice(&batch[..2]);
+        b.extend_from_slice(&batch[1..]);
+        everywhere(add("a", &batch[..2]), "+OK\r\n");
+        everywhere(add("b", &batch[1..]), "+OK\r\n");
+
+        // What the sources hold is what their samples alone built.
+        let (from_a, from_b) = (built(20, &a), built(50, &b));
+        let (arguments, expected): (&[&str], TDigest) = match round % 4 {
+            0 => (
+                &["2", "a", "b"],
+                merged(destination.as_ref(), &[&from_a, &from_b], None, false),
+            ),
+            1 => (
+                &["1", "a", "COMPRESSION", "30"],
+                merged(destination.as_ref(), &[&from_a], Some(30), false),
+            ),
+            2 => (
+                &["3", "b", "a", "b"],
+                merged(
+                    destination.as_ref(),
+                    &[&from_b, &from_a, &from_b],
+                    None,
+                    false,
+                ),
+            ),
+            _ => (
+                &["2", "b", "a", "OVERRIDE"],
+                merged(destination.as_ref(), &[&from_b, &from_a], None, true),
+            ),
+        };
+        let args = [&["TDIGEST.MERGE", "to"][..], arguments].concat();
+        everywhere(command(&args), "+OK\r\n");
+        for cache in [&quiet, &asked] {
+            assert_eq!(
+                bytes(&stored(cache, "to")),
+                bytes(&expected),
+                "round {round}"
+            );
+            assert_eq!(bytes(&stored(cache, "a")), bytes(&from_a), "round {round}");
+            assert_eq!(bytes(&stored(cache, "b")), bytes(&from_b), "round {round}");
+        }
+        if round % 3 == 0 {
+            for key in ["a", "b", "to"] {
+                quantiles(&asked, key, &[0.1, 0.5, 0.9]);
+            }
+        }
+        destination = Some(expected);
+    }
+    assert!(stored(&quiet, "a").total_compressions() > 3);
+    assert!(stored(&quiet, "b").total_compressions() > 0);
+
+    // A digest that was merged from keeps the centroids that were read, as
+    // one that was asked does, until its next write. MEMORY USAGE shows them.
+    let usage = |cache: &MyCache, key: &str| {
+        let entry = cache.databases[0].mocha.get_entry(key.as_bytes()).unwrap();
+        entry.value.data.estimated_memory_usage(0)
+    };
+    let nodes = stored(&quiet, "a").estimated_heap_usage();
+    let with_centroids = usage(&quiet, "a");
+    everywhere(add("a", &[1.0]), "+OK\r\n");
+    let without = usage(&quiet, "a");
+    assert!(with_centroids > without, "{with_centroids} {without}");
+    assert!(nodes <= 130 * 16, "{nodes}");
+}
+
+#[test]
+fn tdigest_merge_runs_inside_exec_and_lua() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["TDIGEST.CREATE", "a"],
+        &["TDIGEST.MERGE", "m", "1", "a"],
+        &["TDIGEST.ADD", "a", "3", "1", "2"],
+        &["TDIGEST.MERGE", "m", "2", "a", "a"],
+        &["TDIGEST.QUANTILE", "m", "0", "1"],
+        &["TDIGEST.MERGE", "m", "1", "none"],
+        &["TDIGEST.MERGE", "text", "1", "a"],
+        &["TDIGEST.MERGE", "m", "1", "a", "COMPRESSION", "x"],
+        &["TDIGEST.MERGE", "a", "1", "m", "OVERRIDE"],
+        &["TDIGEST.QUANTILE", "a", "0.5"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    assert_eq!(
+        text(reply),
+        format!(
+            "*10\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n{}{KEY_NOT_FOUND}{WRONG_TYPE}{BAD_COMPRESSION}+OK\r\n{}",
+            doubles(&["1", "3"]),
+            doubles(&["2"]),
+        )
+    );
+    let a = built(100, &[3.0, 1.0, 2.0]);
+    let m = merged(Some(&empty(100)), &[&a, &a], None, false);
+    assert_eq!(digest(&cache, "m"), Some((None, m.clone())));
+    assert_eq!(
+        digest(&cache, "a"),
+        Some((None, merged(None, &[&m], None, false)))
+    );
+    assert_eq!(stored(&cache, "a").observations(), 6);
+
+    // A script can merge and go on with what the merged digest answers.
+    let script = eval(
+        "redis.call('TDIGEST.MERGE', KEYS[1], 2, KEYS[2], KEYS[3], 'COMPRESSION', 40) \
+         local q = redis.call('TDIGEST.QUANTILE', KEYS[1], 1) \
+         redis.call('TDIGEST.ADD', KEYS[2], q[1] * 2) \
+         return q",
+        &["lua", "a", "m"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, script, 20, None)), doubles(&["3"]));
+    assert_eq!(
+        digest(&cache, "lua"),
+        Some((
+            None,
+            merged(None, &[&stored(&cache, "m"), &m], Some(40), false)
+        ))
+    );
+    assert_eq!(stored(&cache, "a").observations(), 7);
+    let missing = eval(
+        "return redis.pcall('TDIGEST.MERGE', KEYS[1], 1, KEYS[2])",
+        &["lua", "none"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, missing, 30, None)), KEY_NOT_FOUND);
+    let options = eval(
+        "return redis.pcall('TDIGEST.MERGE', KEYS[1], 1, KEYS[2], 'SIZE', 5)",
+        &["lua", "a"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, options, 40, None)), WRONG_KEYWORD);
+}
+
+#[test]
+fn tdigest_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
+    // One replica applies the log normally. The other is in the snapshot
+    // `Start` phase, where the merged digest is recorded as the value the
+    // destination gets, so that replaying the record needs no source.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+
+    // Each operation with its reply and whether it changes anything.
+    let mut operations: Vec<(Operation, &str, bool)> = vec![
+        (command(&["SET", "text", "value"]), "+OK\r\n", true),
+        (
+            command(&["TDIGEST.CREATE", "a", "COMPRESSION", "10"]),
+            "+OK\r\n",
+            true,
+        ),
+        (
+            command(&["TDIGEST.CREATE", "b", "COMPRESSION", "25"]),
+            "+OK\r\n",
+            true,
+        ),
+        (
+            command(&["TDIGEST.MERGE", "to", "1", "none"]),
+            KEY_NOT_FOUND,
+            false,
+        ),
+        (
+            command(&["TDIGEST.MERGE", "text", "1", "a"]),
+            WRONG_TYPE,
+            false,
+        ),
+        (
+            command(&["TDIGEST.MERGE", "to", "1", "a", "SIZE", "5"]),
+            WRONG_KEYWORD,
+            false,
+        ),
+    ];
+    for round in 0..150_u32 {
+        let batch: Vec<f64> = (0..4)
+            .map(|at| f64::from((round * 4 + at) * 7919 % 307) / 2.0)
+            .collect();
+        operations.push((add("a", &batch), "+OK\r\n", true));
+        operations.push((add("b", &batch[1..]), "+OK\r\n", true));
+        let merge: &[&str] = match round % 5 {
+            0 => &["TDIGEST.MERGE", "to", "2", "a", "b"],
+            1 => &["TDIGEST.MERGE", "to", "2", "to", "a"],
+            2 => &["TDIGEST.MERGE", "to", "1", "b", "COMPRESSION", "15"],
+            3 => &["TDIGEST.MERGE", "a", "1", "b"],
+            _ => &["TDIGEST.MERGE", "to", "3", "b", "a", "b", "OVERRIDE"],
+        };
+        operations.push((command(merge), "+OK\r\n", true));
+        if round % 20 == 0 {
+            operations.push((
+                command(&["TDIGEST.MERGE", "to", "2", "a", "text"]),
+                WRONG_TYPE,
+                false,
+            ));
+        }
+    }
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 0;
+    for (operation, expected, changes) in operations {
+        clock += 1;
+        assert_eq!(
+            text(apply(&plain, operation.clone(), clock, None)),
+            expected
+        );
+        let before = (queue.len(), revision);
+        let reply = text(apply(
+            &snapshotting,
+            operation,
+            clock,
+            Some((&mut queue, &mut revision)),
+        ));
+        assert_eq!(reply, expected);
+        // A refused merge leaves no record and takes no revision.
+        assert_eq!(
+            (queue.len(), revision) != before,
+            changes,
+            "operation {clock}: {reply}"
+        );
+    }
+    // Every merge is recorded as the digest it stored, not as itself.
+    let recorded = queue
+        .iter()
+        .filter(|delta| matches!(delta.request, BaseOperation::Insert(_)))
+        .count();
+    assert_eq!(recorded, 150);
+
+    for key in ["a", "b", "to"] {
+        let expected = stored(&plain, key);
+        assert_eq!(
+            bytes(&stored(&snapshotting, key)),
+            bytes(&expected),
+            "{key}"
+        );
+        assert!(expected.total_compressions() > 0, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn tdigest_merge_snapshot_cas_replays_every_scan_cut() {
+    let cache = MyCache::new(2).unwrap();
+    let mut clock = 0;
+    let mut tick = || {
+        clock += 1;
+        clock
+    };
+    let samples =
+        |from: u32, count: u32| -> Vec<f64> { (from..from + count).map(f64::from).collect() };
+    // Before the scan: two sources, a destination that stays, one that is
+    // deleted during the scan, and one that expires during it.
+    for (key, from) in [
+        ("a", 0),
+        ("b", 100),
+        ("old", 200),
+        ("gone", 300),
+        ("brief", 400),
+    ] {
+        let create = command(&["TDIGEST.CREATE", key, "COMPRESSION", "2"]);
+        assert_eq!(text(apply(&cache, create, tick(), None)), "+OK\r\n");
+        let reply = apply(&cache, add(key, &samples(from, 30)), tick(), None);
+        assert_eq!(text(reply), "+OK\r\n");
+    }
+    let expire = command(&["PEXPIRE", "brief", "40"]);
+    assert_eq!(text(apply(&cache, expire, tick(), None)), ":1\r\n");
+
+    let operations = [
+        (command(&["TDIGEST.MERGE", "old", "1", "a"]), true),
+        (command(&["TDIGEST.MERGE", "fresh", "2", "a", "b"]), true),
+        (add("a", &samples(30, 25)), true),
+        (
+            command(&["TDIGEST.MERGE", "fresh", "2", "fresh", "a"]),
+            true,
+        ),
+        (command(&["TDIGEST.MERGE", "fresh", "1", "absent"]), false),
+        (
+            command(&["TDIGEST.MERGE", "old", "1", "a", "SIZE", "3"]),
+            false,
+        ),
+        (command(&["DEL", "gone"]), true),
+        (command(&["TDIGEST.MERGE", "gone", "1", "gone"]), false),
+        (
+            command(&["TDIGEST.MERGE", "gone", "2", "b", "a", "COMPRESSION", "4"]),
+            true,
+        ),
+        (command(&["TDIGEST.MERGE", "brief", "1", "b"]), true),
+        (add("b", &samples(130, 40)), true),
+        (command(&["DEL", "fresh"]), true),
+        (
+            command(&["TDIGEST.MERGE", "fresh", "3", "b", "old", "b", "OVERRIDE"]),
+            true,
+        ),
+        (
+            exec(&[
+                &["TDIGEST.MERGE", "batch", "1", "a"],
+                &["TDIGEST.ADD", "batch", "-1"],
+                &["TDIGEST.MERGE", "batch", "1", "absent"],
+                &["TDIGEST.MERGE", "old", "2", "batch", "b"],
+            ]),
+            true,
+        ),
+        (command(&["TDIGEST.MERGE", "a", "1", "b"]), true),
+    ];
+
+    let mut cuts = vec![dump(&cache).await];
+    let mut queue = Vec::new();
+    let mut revision = 7;
+    for (operation, changes) in operations {
+        let before = (queue.len(), revision);
+        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
+        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
+        cuts.push(dump(&cache).await);
+    }
+    // The merge into `brief` dropped its TTL, so it is still there long
+    // after it would have expired, and can be merged into again.
+    while tick() < 400 {}
+    let merge = command(&["TDIGEST.MERGE", "brief", "1", "a"]);
+    let reply = apply(&cache, merge, tick(), Some((&mut queue, &mut revision)));
+    assert_eq!(text(reply), "+OK\r\n");
+    cuts.push(dump(&cache).await);
+
+    let keys = ["a", "b", "old", "gone", "brief", "fresh", "batch", "absent"];
+    let expected = keys.map(|key| digest(&cache, key));
+    assert!(
+        expected[..7]
+            .iter()
+            .all(|entry| matches!(entry, Some((None, _))))
+    );
+    assert_eq!(expected[7], None);
+    let observations = |at: usize| expected[at].as_ref().unwrap().1.observations();
+    // `brief`: its 30 samples, 70 of `b`, then `a` after it took in `b`.
+    assert_eq!(observations(4), 30 + 30 + 55 + 70);
+    assert_eq!(expected[3].as_ref().unwrap().1.compression(), 4);
+    assert_eq!(observations(3), 30 + 55);
+    for (cut, full) in cuts.iter().enumerate() {
+        let restored = restore(full, &queue, cache.get_write_clock()).await;
+        for (key, expected) in keys.iter().zip(&expected) {
+            let actual = digest(&restored, key);
+            assert_eq!(
+                actual.as_ref().map(|(ttl, digest)| (*ttl, bytes(digest))),
+                expected.as_ref().map(|(ttl, digest)| (*ttl, bytes(digest))),
+                "{key}, scan after operation {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tdigest_merge_is_refused_whole_when_the_samples_can_no_longer_be_counted() {
+    // `test_negative_tdigest_merge_crashes_recursive` of RedisBloom: merge z
+    // 5 x y x y x, then z into itself five times over, again and again.
+    // Every round multiplies the samples by six until `i64::MAX` is passed.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 0;
+    let mut everywhere = |operation: Operation| -> (String, bool) {
+        clock += 1;
+        let expected = text(apply(&plain, operation.clone(), clock, None));
+        let before = (queue.len(), revision);
+        let snapshot = Some((&mut queue, &mut revision));
+        let reply = text(apply(&snapshotting, operation, clock, snapshot));
+        assert_eq!(reply, expected);
+        (reply, (queue.len(), revision) != before)
+    };
+    for (key, from) in [("x", 1), ("y", 101)] {
+        let create = command(&["TDIGEST.CREATE", key, "COMPRESSION", "1000"]);
+        assert_eq!(everywhere(create).0, "+OK\r\n");
+        let samples: Vec<f64> = (from..from + 20).map(f64::from).collect();
+        assert_eq!(everywhere(add(key, &samples)).0, "+OK\r\n");
+    }
+
+    let mut rounds = 0;
+    let before = loop {
+        let grow = command(&["TDIGEST.MERGE", "z", "5", "x", "y", "x", "y", "x"]);
+        assert_eq!(everywhere(grow), ("+OK\r\n".to_string(), true));
+        let before = digest(&plain, "z");
+        let sixfold = command(&["TDIGEST.MERGE", "z", "5", "z", "z", "z", "z", "z"]);
+        match everywhere(sixfold) {
+            (reply, true) if reply == "+OK\r\n" => rounds += 1,
+            // The merge that does not fit is refused and recorded nowhere.
+            refused => {
+                assert_eq!(refused, (OVERFLOW.to_string(), false));
+                break before;
+            }
+        }
+    };
+    assert_eq!(rounds, 21);
+
+    // Part of the new digest was built when the merge was given up, but the
+    // destination still holds the old one, every bit of it. (Redis has
+    // compressed it by then, as it compresses every digest it merges from.)
+    assert_eq!(digest(&plain, "z"), before);
+    let z = stored(&plain, "z");
+    assert_eq!(z.observations(), 2_632_434_076_845_342_740);
+    assert!(z.observations().checked_mul(6).is_none());
+    assert_eq!(bytes(&stored(&snapshotting, "z")), bytes(&z));
+    assert_eq!(quantiles(&plain, "z", &[0.0, 1.0]), [1.0, 120.0]);
+
+    // What does fit is still merged. Weights this large are rounded when a
+    // digest is compressed, as in Redis, so the count is close to twice the
+    // old one, not exactly that.
+    let x = stored(&plain, "x");
+    let small = command(&["TDIGEST.MERGE", "z", "2", "z", "x"]);
+    assert_eq!(everywhere(small), ("+OK\r\n".to_string(), true));
+    let doubled = stored(&plain, "z");
+    assert_eq!(
+        bytes(&doubled),
+        bytes(&merged(Some(&z), &[&z, &x], None, false))
+    );
+    assert_eq!(bytes(&stored(&snapshotting, "z")), bytes(&doubled));
+    let exact = 2 * i128::from(z.observations()) + 20;
+    assert!((i128::from(doubled.observations()) - exact).abs() < 4096);
+}
+
+#[test]
+fn tdigest_merge_never_shows_a_destination_half_built() {
+    // A merge builds a new digest from many centroids, compressing it on the
+    // way, and only then stores it. A lease read runs beside the apply thread
+    // and must see the destination before or after a merge, never in between,
+    // and the sources untouched.
+    let cache = MyCache::new(2).unwrap();
+    for key in ["a", "b"] {
+        let args = ["TDIGEST.CREATE", key, "COMPRESSION", "10"];
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    }
+    assert_eq!(text(run(&cache, &["TDIGEST.ADD", "a", "0"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.ADD", "b", "0"])), "+OK\r\n");
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.MERGE", "to", "2", "a", "b"])),
+        "+OK\r\n"
+    );
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut largest = 0.0;
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    // The samples are 0, 1, 2, ... and every merge takes in
+                    // all of them so far: the minimum never moves, the
+                    // maximum only grows, and the values between are in
+                    // order.
+                    let values = quantiles(&cache, "to", &[0.0, 0.25, 0.5, 0.75, 1.0]);
+                    assert_eq!(values[0], 0.0);
+                    assert!(
+                        values.windows(2).all(|pair| pair[0] <= pair[1]),
+                        "{values:?}"
+                    );
+                    assert!(values[4] >= largest, "{values:?} after {largest}");
+                    assert_eq!(values[4].fract(), 0.0);
+                    largest = values[4];
+                    for key in ["a", "b"] {
+                        let values = quantiles(&cache, key, &[0.0, 1.0]);
+                        assert_eq!(values[0], 0.0);
+                        assert_eq!(values[1].fract(), 0.0);
+                    }
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // The second half runs in the snapshot `Start` phase.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        let mut clock = 0;
+        for step in 1..=1_500_u32 {
+            let key = if step % 2 == 0 { "a" } else { "b" };
+            let merge: &[&str] = if step % 3 == 0 {
+                &["TDIGEST.MERGE", "to", "2", "a", "b", "OVERRIDE"]
+            } else {
+                &[
+                    "TDIGEST.MERGE",
+                    "to",
+                    "3",
+                    "b",
+                    "a",
+                    "b",
+                    "OVERRIDE",
+                    "COMPRESSION",
+                    "7",
+                ]
+            };
+            for operation in [add(key, &[f64::from(step)]), command(merge)] {
+                clock += 1;
+                let snapshot = (step > 750).then_some((&mut queue, &mut revision));
+                assert_eq!(text(apply(&cache, operation, clock, snapshot)), "+OK\r\n");
+            }
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    // `a` took the even samples and `b` the odd ones, after a zero each.
+    let samples = |odd: u32| -> Vec<f64> {
+        let later = (1..=1_500_u32).filter(|at| at % 2 == odd);
+        std::iter::once(0).chain(later).map(f64::from).collect()
+    };
+    let (a, b) = (samples(0), samples(1));
+    let (a, b) = (built(10, &a), built(10, &b));
+    assert_eq!(bytes(&stored(&cache, "a")), bytes(&a));
+    assert_eq!(bytes(&stored(&cache, "b")), bytes(&b));
+    assert_eq!(
+        bytes(&stored(&cache, "to")),
+        bytes(&merged(None, &[&a, &b], None, false))
     );
 }
