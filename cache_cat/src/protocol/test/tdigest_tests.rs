@@ -41,6 +41,7 @@ const BAD_NUMKEYS: &str = "-ERR T-Digest: error parsing numkeys\r\n";
 const NUMKEYS_NOT_POSITIVE: &str = "-ERR T-Digest: numkeys needs to be a positive integer\r\n";
 const DESTINATION_ALLOCATION_FAILED: &str =
     "-ERR T-Digest: allocation of destination digest failed\r\n";
+const MIN_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.min' command\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -137,6 +138,30 @@ fn quantiles(cache: &MyCache, key: &str, fractions: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+/// TDIGEST.MIN of `key` on the lease-read path, as a number.
+fn minimum(cache: &MyCache, key: &str) -> f64 {
+    let Operation::Read(read) = command(&["TDIGEST.MIN", key]) else {
+        panic!("TDIGEST.MIN is a read");
+    };
+    match read_request(cache, read, 0, u64::MAX / 2) {
+        Value::Double(value) => value,
+        other => panic!("{other:?} is not a double"),
+    }
+}
+
+/// One double as RESP2 sends it, a bulk string, and as RESP3 does.
+fn double(value: &str) -> [String; 2] {
+    [
+        format!("${}\r\n{value}\r\n", value.len()),
+        format!(",{value}\r\n"),
+    ]
+}
+
+/// A reply as a RESP2 and as a RESP3 client receives it.
+fn both(reply: &Value) -> [String; 2] {
+    [2, 3].map(|protocol| String::from_utf8(reply.encode_proto(protocol)).unwrap())
+}
+
 fn exec(commands: &[&[&str]]) -> Operation {
     Operation::Redis(RedisOperation::RedisExec(ExecParams {
         operations: commands
@@ -219,6 +244,13 @@ fn stored(cache: &MyCache, key: &str) -> TDigest {
     digest(cache, key)
         .unwrap_or_else(|| panic!("{key} is missing"))
         .1
+}
+
+/// What `MEMORY USAGE` counts for the value stored at `key` on this node. For
+/// a digest that includes the centroids queries have built beside it.
+fn memory_usage(cache: &MyCache, key: &str) -> usize {
+    let entry = cache.databases[0].mocha.get_entry(key.as_bytes()).unwrap();
+    entry.value.data.estimated_memory_usage(0)
 }
 
 /// The snapshot encoding of a digest. Unlike `==` it tells 0 from -0.
@@ -2503,4 +2535,352 @@ fn tdigest_merge_never_shows_a_destination_half_built() {
         bytes(&stored(&cache, "to")),
         bytes(&merged(None, &[&a, &b], None, false))
     );
+}
+
+#[test]
+fn tdigest_min_answers_with_the_smallest_sample_and_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    // `test_tdigest_min_max` of RedisBloom: nothing to answer before the
+    // first sample, then the smallest of 1 to 100.
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "t"])), "+OK\r\n");
+    assert_eq!(both(&run(&cache, &["TDIGEST.MIN", "t"])), double("nan"));
+    let samples: Vec<f64> = (1..=100).map(f64::from).collect();
+    let reply = apply(&cache, add("t", &samples), 1_000, None);
+    assert_eq!(text(reply), "+OK\r\n");
+    let (_, before) = digest(&cache, "t").unwrap();
+    let counted = memory_usage(&cache, "t");
+
+    // A bulk string in RESP2, a double in RESP3.
+    assert_eq!(both(&run(&cache, &["tdigest.min", "t"])), double("1"));
+
+    // The digest is as the log left it, all 100 samples still in the tail.
+    // A query for a quantile builds centroids beside it; this one does not.
+    let (ttl, after) = digest(&cache, "t").unwrap();
+    assert_eq!(ttl, None);
+    assert_eq!(bytes(&after), bytes(&before));
+    assert_eq!((after.node_count(), after.total_compressions()), (100, 0));
+    assert_eq!(memory_usage(&cache, "t"), counted);
+    assert_eq!(quantiles(&cache, "t", &[0.0]), [1.0]);
+    assert!(memory_usage(&cache, "t") > counted);
+    assert_eq!(both(&run(&cache, &["TDIGEST.MIN", "t"])), double("1"));
+
+    // The value is printed as Redis prints a double.
+    let printed = [
+        ("f", &["2.25", "-1.5", "1e21"][..], "-1.5"),
+        ("large", &["3e21", "1e21"], "1e+21"),
+        ("tiny", &["1", "5e-324"], "5e-324"),
+        (
+            "lowest",
+            &["0", "-1.7976931348623157e308"],
+            "-1.7976931348623157e+308",
+        ),
+        ("tenth", &["0.30000000000000004", "0.1"], "0.1"),
+        // Of two zeros the one that came first stays.
+        ("zero", &["0", "-0"], "0"),
+        ("minus", &["-0", "0"], "-0"),
+    ];
+    for (key, samples, smallest) in printed {
+        assert_eq!(text(run(&cache, &["TDIGEST.CREATE", key])), "+OK\r\n");
+        let args = [&["TDIGEST.ADD", key][..], samples].concat();
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n", "{key}");
+        let reply = run(&cache, &["TDIGEST.MIN", key]);
+        assert_eq!(both(&reply), double(smallest), "{key}");
+    }
+
+    // Asking does not touch the TTL either.
+    assert_eq!(text(run(&cache, &["PEXPIRE", "t", "100000"])), ":1\r\n");
+    let (ttl, _) = digest(&cache, "t").unwrap();
+    assert_eq!(both(&run(&cache, &["TDIGEST.MIN", "t"])), double("1"));
+    let (kept, stored) = digest(&cache, "t").unwrap();
+    assert!(ttl.is_some() && kept == ttl);
+    assert_eq!(bytes(&stored), bytes(&before));
+}
+
+#[test]
+fn tdigest_min_needs_a_digest_and_takes_the_key_alone() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["CF.ADD", "cuckoo", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "t"])), "+OK\r\n");
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.ADD", "t", "3", "1", "2"])),
+        "+OK\r\n"
+    );
+
+    assert_eq!(text(run(&cache, &["TDIGEST.MIN", "none"])), KEY_NOT_FOUND);
+    for key in ["text", "cuckoo"] {
+        assert_eq!(
+            text(run(&cache, &["TDIGEST.MIN", key])),
+            WRONG_TYPE,
+            "{key}"
+        );
+    }
+
+    // The argument count is checked before the key.
+    assert_eq!(text(run(&cache, &["TDIGEST.MIN"])), MIN_ARITY);
+    for key in ["t", "text", "none"] {
+        for extra in ["1", key] {
+            let args = ["TDIGEST.MIN", key, extra];
+            assert_eq!(text(run(&cache, &args)), MIN_ARITY, "{args:?}");
+        }
+    }
+    assert_eq!(digest(&cache, "none"), None);
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+
+    // A digest that has expired is a missing key, by the clock of the read.
+    assert_eq!(text(run(&cache, &["PEXPIRE", "t", "100000"])), ":1\r\n");
+    let expiry = digest(&cache, "t").unwrap().0.unwrap();
+    let args = ["TDIGEST.MIN", "t"];
+    assert_eq!(read_at(&cache, &args, expiry - 1), "$1\r\n1\r\n");
+    assert_eq!(read_at(&cache, &args, expiry), KEY_NOT_FOUND);
+}
+
+#[test]
+fn tdigest_min_agrees_with_the_lowest_quantile_as_the_redisbloom_tests_expect() {
+    let cache = MyCache::new(2).unwrap();
+    // `test_tdigest_quantile`: compression 500 and x * 0.01 for x in
+    // 1..10000.
+    let args = ["TDIGEST.CREATE", "from", "COMPRESSION", "500"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    let samples: Vec<f64> = (1..10_000).map(|x| f64::from(x) * 0.01).collect();
+    for chunk in samples.chunks(100) {
+        let reply = apply(&cache, add("from", chunk), 1_000, None);
+        assert_eq!(text(reply), "+OK\r\n");
+    }
+    assert_eq!(minimum(&cache, "from"), 0.01);
+    assert_eq!(quantiles(&cache, "from", &[0.0]), [0.01]);
+
+    // `test_tdigest_merge_percentile`: the same holds for the digest a merge
+    // builds from it.
+    let args = ["TDIGEST.MERGE", "to", "1", "from", "COMPRESSION", "500"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(minimum(&cache, "to"), 0.01);
+    assert_eq!(quantiles(&cache, "to", &[0.0]), [0.01]);
+}
+
+#[test]
+fn tdigest_min_of_a_merged_digest_is_the_smallest_sample_it_took_in() {
+    let cache = MyCache::new(2).unwrap();
+    // Coarse digests: nearly every centroid stands for many samples, and a
+    // merge takes in centroids. The smallest sample still comes through.
+    let sources = [
+        ("a", "1", 40..400),
+        ("b", "2", -7..900),
+        ("c", "100", 3..50),
+    ];
+    for (key, compression, samples) in sources {
+        let args = ["TDIGEST.CREATE", key, "COMPRESSION", compression];
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+        // The largest first, so the smallest is the last to arrive.
+        let samples: Vec<f64> = samples.rev().map(f64::from).collect();
+        let reply = apply(&cache, add(key, &samples), 1_000, None);
+        assert_eq!(text(reply), "+OK\r\n", "{key}");
+    }
+    let untouched = ["a", "b", "c"].map(|key| bytes(&stored(&cache, key)));
+    assert_eq!(
+        ["a", "b", "c"].map(|key| minimum(&cache, key)),
+        [40.0, -7.0, 3.0]
+    );
+
+    let args = ["TDIGEST.MERGE", "d", "2", "a", "c", "COMPRESSION", "1"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(minimum(&cache, "d"), 3.0);
+    // The destination that is kept counts, and so does what was merged
+    // before.
+    let args = ["TDIGEST.MERGE", "d", "1", "b"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(minimum(&cache, "d"), -7.0);
+    let args = ["TDIGEST.MERGE", "e", "2", "a", "d", "COMPRESSION", "3"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(minimum(&cache, "e"), -7.0);
+    assert!(stored(&cache, "e").node_count() < 20);
+    // OVERRIDE drops what the destination held, its minimum included.
+    let args = ["TDIGEST.MERGE", "d", "1", "a", "OVERRIDE"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(minimum(&cache, "d"), 40.0);
+
+    // A digest merged from empty ones has no samples and no minimum.
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "empty"])), "+OK\r\n");
+    let args = ["TDIGEST.MERGE", "none", "2", "empty", "empty"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(both(&run(&cache, &["TDIGEST.MIN", "none"])), double("nan"));
+
+    assert_eq!(
+        ["a", "b", "c"].map(|key| bytes(&stored(&cache, key))),
+        untouched
+    );
+}
+
+const ADD_BELOW_MIN: &str = "local low = redis.call('TDIGEST.MIN', KEYS[1]) \
+                             redis.call('TDIGEST.ADD', KEYS[1], low - 1) \
+                             redis.call('SET', KEYS[2], low) \
+                             return low";
+
+#[test]
+fn tdigest_min_inside_exec_and_lua_sees_the_writes_before_it() {
+    let cache = MyCache::new(2).unwrap();
+    let transaction = exec(&[
+        &["TDIGEST.CREATE", "t"],
+        &["TDIGEST.MIN", "t"],
+        &["TDIGEST.ADD", "t", "30", "10", "20"],
+        &["TDIGEST.MIN", "t"],
+        &["TDIGEST.ADD", "t", "-4.5"],
+        &["TDIGEST.MIN", "t"],
+        &["TDIGEST.MIN", "none"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    let [nothing, ten, lowest] = ["nan", "10", "-4.5"].map(double);
+    let expected = [0, 1].map(|protocol| {
+        format!(
+            "*7\r\n+OK\r\n{}+OK\r\n{}+OK\r\n{}{KEY_NOT_FOUND}",
+            nothing[protocol], ten[protocol], lowest[protocol]
+        )
+    });
+    assert_eq!(both(&reply), expected);
+    assert_eq!(
+        digest(&cache, "t"),
+        Some((None, built(100, &[30.0, 10.0, 20.0, -4.5])))
+    );
+
+    // A script gets the value as it gets it from Redis, a bulk string, and
+    // can go on to write what it read.
+    let script = eval(ADD_BELOW_MIN, &["t", "seen"], &[]);
+    assert_eq!(text(apply(&cache, script, 20, None)), "$4\r\n-4.5\r\n");
+    assert_eq!(text(run(&cache, &["GET", "seen"])), "$4\r\n-4.5\r\n");
+    assert_eq!(
+        digest(&cache, "t"),
+        Some((None, built(100, &[30.0, 10.0, 20.0, -4.5, -5.5])))
+    );
+    assert_eq!(minimum(&cache, "t"), -5.5);
+
+    let create = command(&["TDIGEST.CREATE", "e"]);
+    assert_eq!(text(apply(&cache, create, 30, None)), "+OK\r\n");
+    let empty = eval("return redis.call('TDIGEST.MIN', KEYS[1])", &["e"], &[]);
+    assert_eq!(text(apply(&cache, empty, 40, None)), "$3\r\nnan\r\n");
+    let missing = eval("return redis.pcall('TDIGEST.MIN', KEYS[1])", &["none"], &[]);
+    assert_eq!(text(apply(&cache, missing, 50, None)), KEY_NOT_FOUND);
+    let wrong_type = eval("return redis.pcall('TDIGEST.MIN', KEYS[1])", &["seen"], &[]);
+    assert_eq!(text(apply(&cache, wrong_type, 60, None)), WRONG_TYPE);
+}
+
+#[tokio::test]
+async fn tdigest_min_answers_the_same_on_every_replica_when_a_script_writes_it_back() {
+    // The script adds a sample one below the minimum it read, so a replica
+    // that read differently would hold a different digest from then on. One
+    // replica is in the snapshot `Start` phase, and a third is restored from
+    // that snapshot.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let create = command(&["TDIGEST.CREATE", "t", "COMPRESSION", "5"]);
+    for cache in [&plain, &snapshotting] {
+        assert_eq!(text(apply(cache, create.clone(), 1, None)), "+OK\r\n");
+        assert_eq!(
+            text(apply(cache, add("t", &[1.0, 2.0, 3.0]), 2, None)),
+            "+OK\r\n"
+        );
+    }
+    let scan = dump(&snapshotting).await;
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 2;
+    for round in 0..300_u32 {
+        let operations = [
+            add("t", &[f64::from(round * 31 % 53), f64::from(round % 7)]),
+            eval(ADD_BELOW_MIN, &["t", "seen"], &[]),
+        ];
+        for operation in operations {
+            clock += 1;
+            let expected = text(apply(&plain, operation.clone(), clock, None));
+            assert!(!expected.starts_with('-'), "{expected}");
+            // The plain replica also serves lease reads now and then.
+            if round % 5 == 0 {
+                minimum(&plain, "t");
+            }
+            let reply = apply(
+                &snapshotting,
+                operation,
+                clock,
+                Some((&mut queue, &mut revision)),
+            );
+            assert_eq!(text(reply), expected, "round {round}");
+        }
+    }
+
+    let restored = restore(&scan, &queue, clock).await;
+    let (_, expected) = digest(&plain, "t").unwrap();
+    assert_eq!(expected.observations(), 3 + 300 * 3);
+    assert!(expected.total_compressions() > 20);
+    // The first round added a zero, and each script went one below what it
+    // found: the last one found -299.
+    let replicas = [
+        ("plain", &plain),
+        ("snapshotting", &snapshotting),
+        ("restored", &restored),
+    ];
+    for (replica, cache) in replicas {
+        let (_, stored) = digest(cache, "t").unwrap();
+        assert_eq!(bytes(&stored), bytes(&expected), "{replica}");
+        assert_eq!(minimum(cache, "t"), -300.0, "{replica}");
+        assert_eq!(
+            text(run(cache, &["GET", "seen"])),
+            "$4\r\n-299\r\n",
+            "{replica}"
+        );
+    }
+}
+
+#[test]
+fn tdigest_min_never_observes_a_write_in_progress() {
+    // A write lowers the minimum, appends the node and counts it, and now
+    // and then compresses first. A lease read runs beside the apply thread
+    // and must see the digest only before or after a write.
+    let cache = MyCache::new(2).unwrap();
+    let args = ["TDIGEST.CREATE", "t", "COMPRESSION", "10"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.ADD", "t", "0"])), "+OK\r\n");
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut lowest = 0.0;
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    // The samples are 0, -1, -2, ... in this order: there is
+                    // always a minimum, it is one of them, and it only falls.
+                    let value = minimum(&cache, "t");
+                    assert!(value <= lowest, "{value} after {lowest}");
+                    assert_eq!(value.fract(), 0.0);
+                    // The lowest quantile, read later, cannot lie above it.
+                    lowest = quantiles(&cache, "t", &[0.0])[0];
+                    assert!(lowest <= value, "{lowest} after {value}");
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // The second half runs in the snapshot `Start` phase, where a write
+        // changes a copy and then publishes it.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        for step in 1..=6_000_u32 {
+            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let reply = apply(
+                &cache,
+                add("t", &[-f64::from(step)]),
+                u64::from(step),
+                snapshot,
+            );
+            assert_eq!(text(reply), "+OK\r\n", "{step}");
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    let later = (1..=6_000).map(|step| -f64::from(step));
+    let samples: Vec<f64> = std::iter::once(0.0).chain(later).collect();
+    assert_eq!(bytes(&stored(&cache, "t")), bytes(&built(10, &samples)));
+    assert_eq!(minimum(&cache, "t"), -6_000.0);
 }

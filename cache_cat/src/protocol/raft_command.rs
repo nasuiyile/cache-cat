@@ -117,6 +117,7 @@ use crate::protocol::string::setnx::SetNxCommand;
 use crate::protocol::tdigest::tdigest_add::TDigestAddCommand;
 use crate::protocol::tdigest::tdigest_create::TDigestCreateCommand;
 use crate::protocol::tdigest::tdigest_merge::TDigestMergeCommand;
+use crate::protocol::tdigest::tdigest_min::TDigestMinCommand;
 use crate::protocol::tdigest::tdigest_quantile::TDigestQuantileCommand;
 use crate::protocol::zset::zadd::ZAddCommand;
 use crate::protocol::zset::zcard::ZCardCommand;
@@ -320,6 +321,7 @@ impl RaftCommandFactory {
         factory.register("TDIGEST.ADD", TDigestAddCommand);
         factory.register("TDIGEST.QUANTILE", TDigestQuantileCommand);
         factory.register("TDIGEST.MERGE", TDigestMergeCommand);
+        factory.register("TDIGEST.MIN", TDigestMinCommand);
         factory
     }
 

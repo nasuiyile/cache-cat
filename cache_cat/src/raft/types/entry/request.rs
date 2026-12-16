@@ -13,10 +13,10 @@ use crate::protocol::set::sunionstore::SUnionStoreReq;
 use crate::protocol::string::getset::GetSetParams;
 use crate::protocol::string::mset::MsetParams;
 use crate::protocol::string::pfmerge::PFMergeReq;
-use crate::protocol::tdigest::tdigest_merge::TDigestMergeReq;
 use crate::protocol::string::set::SetParams;
 use crate::protocol::string::setex::SetExParams;
 use crate::protocol::string::setnx::SetNxParams;
+use crate::protocol::tdigest::tdigest_merge::TDigestMergeReq;
 use crate::protocol::transaction::exec::ExecParams;
 use crate::protocol::{key::del::DelParams, string::psetex::PSetExParams};
 use crate::raft::types::entry::base_operation::BaseOperation;
@@ -172,6 +172,7 @@ impl fmt::Display for Request {
                 ReadOperation::CfCount(req) => write!(f, "CfCount: {}", req),
                 ReadOperation::CfInfo(req) => write!(f, "CfInfo: {}", req),
                 ReadOperation::TDigestQuantile(req) => write!(f, "TDigestQuantile: {}", req),
+                ReadOperation::TDigestMin(req) => write!(f, "TDigestMin: {}", req),
                 ReadOperation::Ping(req) => write!(f, "Ping: {}", req),
                 ReadOperation::Echo(req) => write!(f, "Echo: {}", req),
                 ReadOperation::GeoHash(req) => write!(f, "GeoHash: {}", req),
