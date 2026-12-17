@@ -212,8 +212,25 @@ impl TDigest {
     /// the smallest sample of a digest is among the centroids another digest
     /// takes in from it.
     pub fn min(&self) -> f64 {
+        self.extreme(self.min)
+    }
+
+    /// The largest sample (`td_max` as TDIGEST.MAX reads it), or NaN while the
+    /// digest holds no samples.
+    ///
+    /// Like the smallest it is kept as values arrive and read as it is. It
+    /// comes through a `merge` exactly as well: a compression leaves the last
+    /// node a centroid of its own. That rests on the weights adding up
+    /// exactly, which a double does up to 2^53 samples.
+    pub fn max(&self) -> f64 {
+        self.extreme(self.max)
+    }
+
+    /// An extreme as commands report it. Without samples the field holds what
+    /// `td_reset` leaves there, which is not a sample.
+    fn extreme(&self, stored: f64) -> f64 {
         if self.observations() > 0 {
-            self.min
+            stored
         } else {
             f64::NAN
         }
@@ -2248,56 +2265,71 @@ mod tests {
         assert_eq!(first.observations(), 8_000);
     }
 
-    /// Samples of one kind from a seed, with the smallest of them.
-    fn samples_and_smallest(kind: &str, seed: u64, count: usize) -> (Vec<f64>, f64) {
+    /// Samples of one kind from a seed, with the smallest and the largest of
+    /// them.
+    fn samples_and_extremes(kind: &str, seed: u64, count: usize) -> (Vec<f64>, f64, f64) {
         let mut rng = Rng(seed);
         let samples: Vec<f64> = (0..count)
             .map(|at| sample(kind, &mut rng, at, count))
             .collect();
         let smallest = samples.iter().copied().fold(f64::INFINITY, f64::min);
-        (samples, smallest)
+        let largest = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (samples, smallest, largest)
+    }
+
+    /// What TDIGEST.MIN and TDIGEST.MAX answer, by their bits.
+    fn extremes(digest: &TDigest) -> Vec<u64> {
+        bits(&[digest.min(), digest.max()])
     }
 
     #[test]
-    fn the_minimum_is_the_smallest_sample_and_nan_without_one() {
+    fn the_extremes_are_the_smallest_and_largest_sample_and_nan_without_one() {
         let mut digest = TDigest::new(100).unwrap();
-        // What an empty digest stores in its place is never the answer.
-        assert_eq!(digest.min, f64::MAX);
-        assert!(digest.min().is_nan());
+        // What an empty digest stores in their place is never the answer.
+        assert_eq!((digest.min, digest.max), (f64::MAX, -f64::MAX));
+        assert!(digest.min().is_nan() && digest.max().is_nan());
 
-        for (sample, smallest) in [
-            (5.0, 5.0),
-            (7.5, 5.0),
-            (-3.25, -3.25),
-            (-3.25, -3.25),
-            (1e300, -3.25),
-            (-1e300, -1e300),
+        for (sample, smallest, largest) in [
+            (5.0, 5.0, 5.0),
+            (7.5, 5.0, 7.5),
+            (-3.25, -3.25, 7.5),
+            (-3.25, -3.25, 7.5),
+            (7.5, -3.25, 7.5),
+            (1e300, -3.25, 1e300),
+            (-1e300, -1e300, 1e300),
         ] {
             digest.add(sample).unwrap();
-            assert_eq!(digest.min(), smallest, "after {sample}");
+            let extremes = (digest.min(), digest.max());
+            assert_eq!(extremes, (smallest, largest), "after {sample}");
         }
 
-        // A sample the digest refuses leaves the minimum where it was.
+        // A sample the digest refuses leaves them where they were.
         for refused in [f64::NEG_INFINITY, f64::NAN, f64::INFINITY] {
             assert_eq!(digest.add(refused), Err(TDigestError::NotFinite));
-            assert_eq!(digest.min(), -1e300);
+            assert_eq!((digest.min(), digest.max()), (-1e300, 1e300));
         }
 
-        // The largest double is a sample like any other.
-        assert_eq!(digest_of(100, &[f64::MAX]).min(), f64::MAX);
-        assert_eq!(digest_of(100, &[f64::MAX, -f64::MAX]).min(), -f64::MAX);
+        // The values an empty digest stores there are samples like any other.
+        for only in [f64::MAX, -f64::MAX] {
+            let digest = digest_of(100, &[only]);
+            assert_eq!((digest.min(), digest.max()), (only, only));
+        }
+        let widest = digest_of(100, &[f64::MAX, -f64::MAX]);
+        assert_eq!((widest.min(), widest.max()), (-f64::MAX, f64::MAX));
 
-        // Of two zeros the one that came first stays: `td_add` replaces the
-        // minimum only by a value that compares below it.
+        // Of two zeros the one that came first stays: `td_add` replaces an
+        // extreme only by a value that compares beyond it.
         for (zeros, negative) in [([0.0, -0.0], false), ([-0.0, 0.0], true)] {
-            let minimum = digest_of(100, &zeros).min();
-            assert_eq!(minimum, 0.0);
-            assert_eq!(minimum.is_sign_negative(), negative, "{zeros:?}");
+            let digest = digest_of(100, &zeros);
+            for extreme in [digest.min(), digest.max()] {
+                assert_eq!(extreme, 0.0);
+                assert_eq!(extreme.is_sign_negative(), negative, "{zeros:?}");
+            }
         }
     }
 
     #[test]
-    fn reading_the_minimum_builds_no_centroids_and_changes_nothing() {
+    fn reading_an_extreme_builds_no_centroids_and_changes_nothing() {
         let kinds = [
             "uniform",
             "ties",
@@ -2309,40 +2341,40 @@ mod tests {
         ];
         for (seed, kind) in (1..).zip(kinds) {
             // Compressions on the way move the samples between centroids; the
-            // minimum is kept beside them.
-            let (samples, smallest) = samples_and_smallest(kind, seed, 5_000);
+            // extremes are kept beside them.
+            let (samples, smallest, largest) = samples_and_extremes(kind, seed, 5_000);
+            let expected = bits(&[smallest, largest]);
             let digest = digest_of(25, &samples);
             assert!(digest.has_tail() && digest.total_compressions() > 20);
             let before = encoded(&digest);
             let heap = digest.estimated_heap_usage();
 
-            assert_eq!(digest.min().to_bits(), smallest.to_bits(), "{kind}");
+            assert_eq!(extremes(&digest), expected, "{kind}");
             assert!(digest.view.0.get().is_none(), "{kind}");
             assert_eq!(digest.estimated_heap_usage(), heap, "{kind}");
             assert_eq!(encoded(&digest), before, "{kind}");
 
-            // A query for the lowest quantile agrees, and the centroids it
-            // builds make no difference to the minimum.
-            assert_eq!(digest.quantiles(&[0.0])[0].to_bits(), smallest.to_bits());
+            // A query for the lowest and the highest quantile agrees, and the
+            // centroids it builds make no difference to the extremes.
+            assert_eq!(bits(&digest.quantiles(&[0.0, 1.0])), expected, "{kind}");
             assert!(digest.view.0.get().is_some(), "{kind}");
-            assert_eq!(digest.min().to_bits(), smallest.to_bits(), "{kind}");
+            assert_eq!(extremes(&digest), expected, "{kind}");
         }
     }
 
     #[test]
-    fn the_minimum_stays_exact_through_merges() {
-        // A merge takes in centroids, not samples. The smallest sample is
-        // always a centroid of its own, however coarse the digests are and
-        // however often what was merged is merged again.
-        let mut smallest = f64::INFINITY;
+    fn the_extremes_stay_exact_through_merges() {
+        // A merge takes in centroids, not samples. The smallest and the
+        // largest sample are always centroids of their own, however coarse
+        // the digests are and however often what was merged is merged again.
+        let (mut smallest, mut largest) = (f64::INFINITY, f64::NEG_INFINITY);
         let mut merged = TDigest::new(3).unwrap();
-        assert!(merged.min().is_nan());
         for round in 0..60 {
-            let (samples, least) =
-                samples_and_smallest("uniform", 0x5EED + round as u64, 150 + round * 41);
-            smallest = smallest.min(least);
+            let (samples, least, most) =
+                samples_and_extremes("uniform", 0x5EED + round as u64, 150 + round * 41);
+            (smallest, largest) = (smallest.min(least), largest.max(most));
             let source = digest_of([1, 2, 5, 100][round % 4], &samples);
-            assert_eq!(source.min(), least, "round {round}");
+            assert_eq!(extremes(&source), bits(&[least, most]), "round {round}");
 
             // As TDIGEST.MERGE builds its destination: a new digest takes in
             // the one it replaces and then the source.
@@ -2350,7 +2382,8 @@ mod tests {
             next.merge(&merged).unwrap();
             next.merge(&source).unwrap();
             merged = next;
-            assert_eq!(merged.min().to_bits(), smallest.to_bits(), "round {round}");
+            let expected = bits(&[smallest, largest]);
+            assert_eq!(extremes(&merged), expected, "round {round}");
         }
         assert_eq!(
             merged.observations(),
@@ -2359,9 +2392,9 @@ mod tests {
         // Far fewer centroids than samples went into the last digest.
         assert!(merged.node_count() < 100);
 
-        // A digest that merged only empty ones has no minimum either.
+        // A digest that merged only empty ones has no extremes either.
         let mut empty = TDigest::new(100).unwrap();
         empty.merge(&TDigest::new(5).unwrap()).unwrap();
-        assert!(empty.min().is_nan());
+        assert!(empty.min().is_nan() && empty.max().is_nan());
     }
 }

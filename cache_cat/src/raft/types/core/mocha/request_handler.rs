@@ -123,6 +123,7 @@ fn read_request_inner<const REPLICATED: bool>(
             my_cache.execute_read(param, db_number, read_clock)
         }
         ReadOperation::TDigestMin(param) => my_cache.execute_read(param, db_number, read_clock),
+        ReadOperation::TDigestMax(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::Ping(param) => param.execute(),
         ReadOperation::Echo(param) => param.execute(),
         ReadOperation::GeoHash(param) => my_cache.execute_read(param, db_number, read_clock),

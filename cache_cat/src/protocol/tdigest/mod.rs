@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 pub mod tdigest_add;
 pub mod tdigest_create;
+pub mod tdigest_max;
 pub mod tdigest_merge;
 pub mod tdigest_min;
 pub mod tdigest_quantile;

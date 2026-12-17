@@ -173,6 +173,7 @@ impl fmt::Display for Request {
                 ReadOperation::CfInfo(req) => write!(f, "CfInfo: {}", req),
                 ReadOperation::TDigestQuantile(req) => write!(f, "TDigestQuantile: {}", req),
                 ReadOperation::TDigestMin(req) => write!(f, "TDigestMin: {}", req),
+                ReadOperation::TDigestMax(req) => write!(f, "TDigestMax: {}", req),
                 ReadOperation::Ping(req) => write!(f, "Ping: {}", req),
                 ReadOperation::Echo(req) => write!(f, "Echo: {}", req),
                 ReadOperation::GeoHash(req) => write!(f, "GeoHash: {}", req),

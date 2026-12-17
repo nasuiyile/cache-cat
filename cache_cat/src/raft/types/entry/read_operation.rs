@@ -57,6 +57,7 @@ use crate::protocol::string::getrange::GetRangeParams;
 use crate::protocol::string::len::StrLenParams;
 use crate::protocol::string::mget::MgetParams;
 use crate::protocol::string::pfcount::PfcountParams;
+use crate::protocol::tdigest::tdigest_max::TDigestMaxParams;
 use crate::protocol::tdigest::tdigest_min::TDigestMinParams;
 use crate::protocol::tdigest::tdigest_quantile::TDigestQuantileParams;
 use crate::protocol::zset::zcard::ZCardParams;
@@ -140,4 +141,5 @@ pub enum ReadOperation {
     CfInfo(CfInfoParams),
     TDigestQuantile(TDigestQuantileParams),
     TDigestMin(TDigestMinParams),
+    TDigestMax(TDigestMaxParams),
 }
