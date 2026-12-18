@@ -43,6 +43,8 @@ const DESTINATION_ALLOCATION_FAILED: &str =
     "-ERR T-Digest: allocation of destination digest failed\r\n";
 const MIN_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.min' command\r\n";
 const MAX_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.max' command\r\n";
+const CDF_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.cdf' command\r\n";
+const BAD_CDF: &str = "-ERR T-Digest: error parsing cdf\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -119,13 +121,14 @@ fn doubles3(values: &[&str]) -> String {
     reply
 }
 
-/// TDIGEST.QUANTILE of `key` on the lease-read path, as numbers.
-fn quantiles(cache: &MyCache, key: &str, fractions: &[f64]) -> Vec<f64> {
-    let fractions: Vec<String> = fractions.iter().map(f64::to_string).collect();
-    let mut args = vec!["TDIGEST.QUANTILE", key];
-    args.extend(fractions.iter().map(String::as_str));
+/// What the query `name` answers for `key` and its numeric arguments on the
+/// lease-read path: an array of doubles, as numbers.
+fn query(cache: &MyCache, name: &str, key: &str, numbers: &[f64]) -> Vec<f64> {
+    let numbers: Vec<String> = numbers.iter().map(f64::to_string).collect();
+    let mut args = vec![name, key];
+    args.extend(numbers.iter().map(String::as_str));
     let Operation::Read(read) = command(&args) else {
-        panic!("TDIGEST.QUANTILE is a read");
+        panic!("{name} is a read");
     };
     let Value::Array(Some(values)) = read_request(cache, read, 0, u64::MAX / 2) else {
         panic!("{args:?} did not reply with an array");
@@ -137,6 +140,16 @@ fn quantiles(cache: &MyCache, key: &str, fractions: &[f64]) -> Vec<f64> {
             other => panic!("{other:?} is not a double"),
         })
         .collect()
+}
+
+/// TDIGEST.QUANTILE of `key` on the lease-read path, as numbers.
+fn quantiles(cache: &MyCache, key: &str, fractions: &[f64]) -> Vec<f64> {
+    query(cache, "TDIGEST.QUANTILE", key, fractions)
+}
+
+/// TDIGEST.CDF of `key` on the lease-read path, as numbers.
+fn cdf(cache: &MyCache, key: &str, values: &[f64]) -> Vec<f64> {
+    query(cache, "TDIGEST.CDF", key, values)
 }
 
 /// TDIGEST.MIN and TDIGEST.MAX of `key` on the lease-read path, as numbers.
@@ -2952,4 +2965,439 @@ fn tdigest_min_and_max_never_observe_a_write_in_progress() {
     let samples: Vec<f64> = std::iter::once(0.0).chain(later).collect();
     assert_eq!(bytes(&stored(&cache, "t")), bytes(&built(10, &samples)));
     assert_eq!(extremes(&cache, "t"), [-6_000.0, 6_000.0]);
+}
+
+#[test]
+fn tdigest_cdf_answers_from_the_stored_digest_and_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    // The example in the Redis documentation, with its replies: below 3 lie
+    // the three samples under it and half of the three at it.
+    let args = ["TDIGEST.CREATE", "t", "COMPRESSION", "1000"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    let samples = [
+        1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+    ];
+    assert_eq!(
+        text(apply(&cache, add("t", &samples), 1_000, None)),
+        "+OK\r\n"
+    );
+    let before = stored(&cache, "t");
+
+    let args = ["TDIGEST.CDF", "t", "0", "1", "2", "3", "4", "5", "6"];
+    let expected = [
+        "0",
+        "0.03333333333333333",
+        "0.13333333333333333",
+        "0.3",
+        "0.5333333333333333",
+        "0.8333333333333334",
+        "1",
+    ];
+    assert_eq!(
+        both(&run(&cache, &args)),
+        [doubles(&expected), doubles3(&expected)]
+    );
+
+    // Redis has compressed its digest by now. This one is as the log left
+    // it: all 15 samples still wait in the tail.
+    let (ttl, after) = digest(&cache, "t").unwrap();
+    assert_eq!(ttl, None);
+    assert_eq!(bytes(&after), bytes(&before));
+    assert_eq!((after.node_count(), after.total_compressions()), (15, 0));
+
+    // The fractions come in the order the values were asked, repeats too.
+    // Between two samples nothing is interpolated.
+    let args = ["TDIGEST.CDF", "t", "6", "0", "3", "3", "1.5", "4.75"];
+    assert_eq!(
+        text(run(&cache, &args)),
+        doubles(&[
+            "1",
+            "0",
+            "0.3",
+            "0.3",
+            "0.06666666666666667",
+            "0.6666666666666666"
+        ])
+    );
+    // A value may be an infinity or far outside the samples.
+    let args = ["TDIGEST.CDF", "t", "-inf", "inf", "1e300", "-1e300", "-0"];
+    assert_eq!(
+        text(run(&cache, &args)),
+        doubles(&["0", "1", "1", "0", "0"])
+    );
+
+    // An empty digest has no fraction to give, whatever is asked; of a
+    // single sample half is below it.
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "e"])), "+OK\r\n");
+    let reply = run(&cache, &["TDIGEST.CDF", "e", "0", "-inf", "inf"]);
+    let nan = ["nan", "nan", "nan"];
+    assert_eq!(both(&reply), [doubles(&nan), doubles3(&nan)]);
+    assert_eq!(text(run(&cache, &["TDIGEST.ADD", "e", "123"])), "+OK\r\n");
+    let args = ["TDIGEST.CDF", "e", "100", "123", "200"];
+    assert_eq!(text(run(&cache, &args)), doubles(&["0", "0.5", "1"]));
+
+    // `test_tdigest_cdf` of RedisBloom: 1 at about 0.01 and 99 at about
+    // 0.99 of the numbers 1 to 99, in the order asked.
+    let args = ["TDIGEST.CREATE", "u", "COMPRESSION", "500"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    for sample in 1..100 {
+        let reply = apply(&cache, add("u", &[f64::from(sample)]), 1_000, None);
+        assert_eq!(text(reply), "+OK\r\n");
+    }
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.CDF", "u", "1.0", "99.0"])),
+        doubles(&["0.005050505050505051", "0.9949494949494949"])
+    );
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.CDF", "u", "99.0", "1.0"])),
+        doubles(&["0.9949494949494949", "0.005050505050505051"])
+    );
+
+    // A query does not touch the TTL either.
+    assert_eq!(text(run(&cache, &["PEXPIRE", "t", "100000"])), ":1\r\n");
+    let (ttl, _) = digest(&cache, "t").unwrap();
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.CDF", "t", "3"])),
+        doubles(&["0.3"])
+    );
+    let (kept, stored) = digest(&cache, "t").unwrap();
+    assert!(ttl.is_some() && kept == ttl);
+    assert_eq!(bytes(&stored), bytes(&before));
+}
+
+#[test]
+fn tdigest_cdf_needs_a_digest_and_looks_at_the_key_before_the_values() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["CF.ADD", "cuckoo", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "t"])), "+OK\r\n");
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.ADD", "t", "1", "2", "3"])),
+        "+OK\r\n"
+    );
+
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.CDF", "none", "2"])),
+        KEY_NOT_FOUND
+    );
+    for key in ["text", "cuckoo"] {
+        assert_eq!(
+            text(run(&cache, &["TDIGEST.CDF", key, "2"])),
+            WRONG_TYPE,
+            "{key}"
+        );
+    }
+
+    // A value that cannot be read shows only when the key holds a digest,
+    // and then nothing is answered, not even for the values before it.
+    let bad_values = [
+        &["two"][..],
+        &["1", "", "2"],
+        &["1", "nan"],
+        &["1e400", "2"],
+        &["2", " 3"],
+    ];
+    for values in bad_values {
+        for (key, expected) in [
+            ("t", BAD_CDF),
+            ("text", WRONG_TYPE),
+            ("none", KEY_NOT_FOUND),
+        ] {
+            let args = [&["TDIGEST.CDF", key][..], values].concat();
+            assert_eq!(text(run(&cache, &args)), expected, "{args:?}");
+        }
+    }
+    // The argument count is checked before the key.
+    for key in ["t", "text", "none"] {
+        assert_eq!(text(run(&cache, &["TDIGEST.CDF", key])), CDF_ARITY, "{key}");
+    }
+    assert_eq!(text(run(&cache, &["TDIGEST.CDF"])), CDF_ARITY);
+    assert_eq!(digest(&cache, "none"), None);
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+
+    // A digest that has expired is a missing key, by the clock of the read.
+    assert_eq!(text(run(&cache, &["PEXPIRE", "t", "100000"])), ":1\r\n");
+    let expiry = digest(&cache, "t").unwrap().0.unwrap();
+    let args = ["TDIGEST.CDF", "t", "0", "2", "4"];
+    assert_eq!(
+        read_at(&cache, &args, expiry - 1),
+        doubles(&["0", "0.5", "1"])
+    );
+    assert_eq!(read_at(&cache, &args, expiry), KEY_NOT_FOUND);
+}
+
+#[test]
+fn tdigest_cdf_leaves_replicas_identical_however_often_it_is_asked() {
+    // Three replicas apply the same log. `quiet` serves no query. `busy` is
+    // asked between all writes, as a leader is. `copying` is asked too and is
+    // in the snapshot `Start` phase, where every write works on a copy.
+    let quiet = MyCache::new(2).unwrap();
+    let busy = MyCache::new(2).unwrap();
+    let copying = MyCache::new(2).unwrap();
+    // The samples lie between 0 and 105.
+    let asked = [-1.0, 0.0, 10.25, 52.5, 100.0, 105.0, 200.0];
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 0;
+    let mut apply_everywhere = |operation: Operation| {
+        clock += 1;
+        for (cache, snapshotting) in [(&quiet, false), (&busy, false), (&copying, true)] {
+            let snapshot = snapshotting.then_some((&mut queue, &mut revision));
+            let reply = apply(cache, operation.clone(), clock, snapshot);
+            assert_eq!(text(reply), "+OK\r\n");
+        }
+    };
+    apply_everywhere(command(&["TDIGEST.CREATE", "t", "COMPRESSION", "20"]));
+
+    let mut samples = Vec::new();
+    for round in 0..900_u32 {
+        // Batches of one to four samples with many equal values.
+        let batch: Vec<f64> = (0..1 + round % 4)
+            .map(|at| f64::from((round * 4 + at) * 7919 % 211) / 2.0)
+            .collect();
+        samples.extend_from_slice(&batch);
+        apply_everywhere(add("t", &batch));
+
+        // The answer is the one a digest that was never asked gives. It does
+        // not matter which query came first after the write: TDIGEST.CDF and
+        // TDIGEST.QUANTILE read the same centroids.
+        if round % 3 != 0 {
+            let fresh = built(20, &samples);
+            let expected = fresh.cdf(&asked);
+            for cache in [&busy, &copying] {
+                if round % 2 == 0 {
+                    let median = quantiles(cache, "t", &[0.5]);
+                    assert_eq!(median, fresh.quantiles(&[0.5]), "round {round}");
+                }
+                assert_eq!(cdf(cache, "t", &asked), expected, "round {round}");
+                assert_eq!(cdf(cache, "t", &asked), expected, "round {round}");
+            }
+        }
+    }
+
+    // All that asking left no trace in what the replicas hold.
+    let expected = built(20, &samples);
+    assert!(expected.total_compressions() > 15);
+    for (replica, cache) in [("quiet", &quiet), ("busy", &busy), ("copying", &copying)] {
+        assert_eq!(bytes(&stored(cache, "t")), bytes(&expected), "{replica}");
+    }
+
+    // A digest that was asked since its last write keeps the centroids it
+    // answered from, and MEMORY USAGE counts them until the next write.
+    let (asked_usage, plain_usage) = (memory_usage(&busy, "t"), memory_usage(&quiet, "t"));
+    assert!(asked_usage > plain_usage, "{asked_usage} {plain_usage}");
+    assert!(
+        asked_usage < plain_usage + 130 * 16,
+        "{asked_usage} {plain_usage}"
+    );
+    apply_everywhere(add("t", &[1.0]));
+    assert_eq!(memory_usage(&busy, "t"), memory_usage(&quiet, "t"));
+    // Only the writes were recorded for the snapshot: the creation and every
+    // command that added samples.
+    assert_eq!(queue.len(), 902);
+}
+
+/// Adds a sample computed from two fractions the digest answered with and
+/// keeps both in a string: writes that depend on what a query answered.
+const ADD_FROM_CDF: &str = "local f = redis.call('TDIGEST.CDF', KEYS[1], ARGV[1], ARGV[2]) \
+                            redis.call('TDIGEST.ADD', KEYS[1], f[1] * 40 + f[2]) \
+                            redis.call('SET', KEYS[2], f[1] .. ':' .. f[2]) \
+                            return f";
+
+#[test]
+fn tdigest_cdf_inside_exec_and_lua_sees_the_writes_before_it() {
+    let cache = MyCache::new(2).unwrap();
+    let transaction = exec(&[
+        &["TDIGEST.CREATE", "t"],
+        &["TDIGEST.CDF", "t", "5"],
+        &["TDIGEST.ADD", "t", "30", "10", "20"],
+        &["TDIGEST.CDF", "t", "5", "10", "15", "20", "30", "35"],
+        &["TDIGEST.ADD", "t", "40"],
+        &["TDIGEST.CDF", "t", "40"],
+        &["TDIGEST.CDF", "none", "5"],
+        &["TDIGEST.CDF", "t", "x"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    let fractions = [
+        "0",
+        "0.16666666666666666",
+        "0.3333333333333333",
+        "0.5",
+        "0.8333333333333334",
+        "1",
+    ];
+    let expected = [doubles, doubles3].map(|array| {
+        format!(
+            "*8\r\n+OK\r\n{}+OK\r\n{}+OK\r\n{}{KEY_NOT_FOUND}{BAD_CDF}",
+            array(&["nan"]),
+            array(&fractions),
+            array(&["0.875"]),
+        )
+    });
+    assert_eq!(both(&reply), expected);
+    assert_eq!(
+        digest(&cache, "t"),
+        Some((None, built(100, &[30.0, 10.0, 20.0, 40.0])))
+    );
+
+    // A script gets the fractions as it gets them from Redis, bulk strings,
+    // and can go on to write what it read.
+    let script = eval(ADD_FROM_CDF, &["t", "seen"], &["20", "35"]);
+    assert_eq!(
+        text(apply(&cache, script, 20, None)),
+        doubles(&["0.375", "0.75"])
+    );
+    assert_eq!(text(run(&cache, &["GET", "seen"])), "$10\r\n0.375:0.75\r\n");
+    assert_eq!(
+        digest(&cache, "t"),
+        Some((None, built(100, &[30.0, 10.0, 20.0, 40.0, 15.75])))
+    );
+
+    let cases = [
+        ("pcall", "t", "'x'", BAD_CDF),
+        ("pcall", "none", "5", KEY_NOT_FOUND),
+        ("pcall", "seen", "5", WRONG_TYPE),
+        ("call", "t", "'-inf', 'inf'", "*2\r\n$1\r\n0\r\n$1\r\n1\r\n"),
+    ];
+    let mut clock = 20;
+    for (call, key, values, expected) in cases {
+        clock += 10;
+        let script = format!("return redis.{call}('TDIGEST.CDF', KEYS[1], {values})");
+        let reply = apply(&cache, eval(&script, &[key], &[]), clock, None);
+        assert_eq!(text(reply), expected, "{script} on {key}");
+    }
+}
+
+#[tokio::test]
+async fn tdigest_cdf_answers_the_same_on_every_replica_when_a_script_writes_it_back() {
+    // The script reads two fractions and adds a sample computed from them,
+    // so a replica that read differently would hold a different digest from
+    // then on. One replica is in the snapshot `Start` phase, and a third is
+    // restored from that snapshot.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let create = command(&["TDIGEST.CREATE", "t", "COMPRESSION", "5"]);
+    for cache in [&plain, &snapshotting] {
+        assert_eq!(text(apply(cache, create.clone(), 1, None)), "+OK\r\n");
+        assert_eq!(
+            text(apply(cache, add("t", &[1.0, 2.0, 3.0]), 2, None)),
+            "+OK\r\n"
+        );
+    }
+    let scan = dump(&snapshotting).await;
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 2;
+    let mut answers = std::collections::HashSet::new();
+    for round in 0..300_u32 {
+        let operations = [
+            add("t", &[f64::from(round * 31 % 53), f64::from(round % 7)]),
+            eval(ADD_FROM_CDF, &["t", "seen"], &["3.5", "26"]),
+        ];
+        for operation in operations {
+            clock += 1;
+            let expected = text(apply(&plain, operation.clone(), clock, None));
+            assert!(!expected.starts_with('-'), "{expected}");
+            // The plain replica also serves lease reads now and then.
+            if round % 5 == 0 {
+                cdf(&plain, "t", &[3.5, 26.0]);
+            }
+            let reply = apply(
+                &snapshotting,
+                operation,
+                clock,
+                Some((&mut queue, &mut revision)),
+            );
+            assert_eq!(text(reply), expected, "round {round}");
+            answers.insert(expected);
+        }
+    }
+    // The scripts read interpolated fractions that kept changing.
+    assert!(answers.len() > 250, "{}", answers.len());
+
+    let restored = restore(&scan, &queue, clock).await;
+    let expected = stored(&plain, "t");
+    assert_eq!(expected.observations(), 3 + 300 * 3);
+    assert!(expected.total_compressions() > 20);
+    let seen = text(run(&plain, &["GET", "seen"]));
+    for (replica, cache) in [("snapshotting", &snapshotting), ("restored", &restored)] {
+        assert_eq!(bytes(&stored(cache, "t")), bytes(&expected), "{replica}");
+        assert_eq!(text(run(cache, &["GET", "seen"])), seen, "{replica}");
+        assert_eq!(
+            cdf(cache, "t", &[3.5, 26.0]),
+            expected.cdf(&[3.5, 26.0]),
+            "{replica}"
+        );
+    }
+}
+
+#[test]
+fn tdigest_cdf_never_observes_a_write_in_progress() {
+    // A compression sorts and rewrites the node arrays, and the first query
+    // after a write builds the centroids it reads while other queries wait
+    // for them. A lease read runs beside the apply thread and must see the
+    // digest only before or after a write, as it would in Redis.
+    let cache = MyCache::new(2).unwrap();
+    let args = ["TDIGEST.CREATE", "t", "COMPRESSION", "10"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.ADD", "t", "0"])), "+OK\r\n");
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut at_smallest = 0.5;
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    let asked = [-1.0, 0.0, 1_500.5, 3_000.5, 4_500.5, 6_000.0, 1e9];
+                    let fractions = cdf(&cache, "t", &asked);
+                    // The samples are 0, 1, 2, ... in this order. Nothing is
+                    // below the first of them and everything below the last
+                    // value asked; the fractions in between are in order.
+                    assert_eq!((fractions[0], fractions[6]), (0.0, 1.0));
+                    assert!(
+                        fractions.windows(2).all(|pair| pair[0] <= pair[1]),
+                        "{fractions:?}"
+                    );
+                    // Half of the smallest sample is below it, so its
+                    // fraction tells how many samples the digest counted: a
+                    // whole number that only grows.
+                    let counted = 0.5 / fractions[1];
+                    assert!((counted - counted.round()).abs() < 1e-6, "{fractions:?}");
+                    assert!(
+                        fractions[1] <= at_smallest,
+                        "{fractions:?} after {at_smallest}"
+                    );
+                    at_smallest = fractions[1];
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // The second half runs in the snapshot `Start` phase, where a write
+        // changes a copy and then publishes it.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        for step in 1..=6_000_u32 {
+            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let reply = apply(
+                &cache,
+                add("t", &[f64::from(step)]),
+                u64::from(step),
+                snapshot,
+            );
+            assert_eq!(text(reply), "+OK\r\n", "{step}");
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    let samples: Vec<f64> = (0..=6_000).map(f64::from).collect();
+    let expected = built(10, &samples);
+    assert_eq!(bytes(&stored(&cache, "t")), bytes(&expected));
+    let asked = [0.0, 1_500.5, 3_000.5, 6_000.0];
+    assert_eq!(cdf(&cache, "t", &asked), expected.cdf(&asked));
 }

@@ -375,6 +375,20 @@ impl TDigest {
         values
     }
 
+    /// For each value, an estimate of the share of the samples below it, with
+    /// half of the samples equal to it, in the order asked (`td_cdf` as
+    /// TDIGEST.CDF calls it, once for every value). An empty digest answers
+    /// NaN.
+    ///
+    /// Like `quantiles` it leaves the digest as it is and reads the centroids
+    /// a compression would leave, which the first query after a write builds
+    /// and the ones until the next write reuse. Every value then costs one
+    /// pass over the centroids up to where it lies.
+    pub fn cdf(&self, values: &[f64]) -> Vec<f64> {
+        let centroids = self.centroids();
+        values.iter().map(|value| centroids.cdf(*value)).collect()
+    }
+
     /// The centroids a query reads: the nodes themselves when all of them are
     /// merged, the view otherwise.
     fn centroids(&self) -> Centroids<'_> {
@@ -552,6 +566,118 @@ impl Centroids<'_> {
         // Past the middle of the last centroid: towards the largest sample.
         let beyond = index - weight - right_weight / 2.0;
         weighted_average(right_mean, beyond, self.max, right_weight / 2.0 - beyond)
+    }
+
+    /// `td_cdf`: the share of the samples below a value, with half of the
+    /// samples equal to it.
+    ///
+    /// The samples of a centroid are taken to lie half below its mean and
+    /// half above, spread evenly as far as the middle of the next centroid.
+    /// A centroid of weight 1 is a sample at exactly its mean, so nothing of
+    /// it is spread. The smallest and the largest sample are known exactly as
+    /// well, which the outermost centroids use.
+    fn cdf(&self, value: f64) -> f64 {
+        let (Some(&left_mean), Some(&right_mean)) = (self.means.first(), self.means.last()) else {
+            return f64::NAN;
+        };
+        if value < self.min {
+            return 0.0;
+        }
+        if value > self.max {
+            return 1.0;
+        }
+        let last = self.means.len() - 1;
+        if last == 0 {
+            // One centroid is one sample, which both extremes are: half of
+            // it counts. The other arm is what the C source has for extremes
+            // that lie apart; no value between them takes it.
+            let width = self.max - self.min;
+            return if value - self.min <= width {
+                0.5
+            } else {
+                (value - self.min) / width
+            };
+        }
+        let weight = self.weight as f64;
+
+        // Below the mean of the first centroid. One of its samples is the
+        // smallest; the rest of its lower half lies between there and the
+        // mean.
+        if value < left_mean {
+            let width = left_mean - self.min;
+            if width > 0.0 {
+                if value == self.min {
+                    return 0.5 / weight;
+                }
+                let left_weight = self.weights[0] as f64;
+                return (1.0 + (value - self.min) / width * (left_weight / 2.0 - 1.0)) / weight;
+            }
+            return 0.0;
+        }
+        // Above the mean of the last centroid, the same from the other end.
+        if value > right_mean {
+            let width = self.max - right_mean;
+            if width > 0.0 {
+                if value == self.max {
+                    return 1.0 - 0.5 / weight;
+                }
+                let right_weight = self.weights[last] as f64;
+                let above =
+                    (1.0 + (self.max - value) / width * (right_weight / 2.0 - 1.0)) / weight;
+                return 1.0 - above;
+            }
+            return 1.0;
+        }
+
+        // From here the value is at the mean of one or more centroids or
+        // between the means of two neighbours. `weight_so_far` is the weight
+        // of the centroids before `at`.
+        let mut weight_so_far = 0.0;
+        for at in 0..last {
+            let mean = self.means[at];
+            if mean == value {
+                // Centroids at the value count as one, half of it below.
+                let mut at_value = 0.0;
+                for (node_mean, node_weight) in self.means[at..].iter().zip(&self.weights[at..]) {
+                    if *node_mean != value {
+                        break;
+                    }
+                    at_value += *node_weight as f64;
+                }
+                return (weight_so_far + at_value / 2.0) / weight;
+            }
+            let next_mean = self.means[at + 1];
+            if mean <= value && value < next_mean {
+                let node_weight = self.weights[at] as f64;
+                let next_weight = self.weights[at + 1] as f64;
+                // The weight between the middles of the two centroids.
+                let between = (node_weight + next_weight) / 2.0;
+                if next_mean - mean > 0.0 {
+                    // The half of a single sample is not between the means:
+                    // on the left it lies below the value, on the right not.
+                    let mut left_unit = 0.0;
+                    let mut right_unit = 0.0;
+                    if node_weight == 1.0 {
+                        if next_weight == 1.0 {
+                            return (weight_so_far + 1.0) / weight;
+                        }
+                        left_unit = 0.5;
+                    } else if next_weight == 1.0 {
+                        right_unit = 0.5;
+                    }
+                    let spread = between - left_unit - right_unit;
+                    let below = weight_so_far + node_weight / 2.0 + left_unit;
+                    return (below + spread * (value - mean) / (next_mean - mean)) / weight;
+                }
+                // The C source's caution against two means too close to
+                // interpolate between.
+                return (weight_so_far + between) / weight;
+            }
+            weight_so_far += self.weights[at] as f64;
+        }
+        // The value is the mean of the last centroid alone, which is the
+        // largest sample.
+        1.0 - 0.5 / weight
     }
 }
 
@@ -2396,5 +2522,477 @@ mod tests {
         let mut empty = TDigest::new(100).unwrap();
         empty.merge(&TDigest::new(5).unwrap()).unwrap();
         assert!(empty.min().is_nan() && empty.max().is_nan());
+    }
+
+    /// Values for every kind of sample at once: below, at and above what each
+    /// kind holds, whole numbers that centroids sit on, values between them,
+    /// both zeros and both infinities. Out of order, with repeats.
+    const VALUES: [f64; 45] = [
+        24.5,
+        f64::NEG_INFINITY,
+        -1e300,
+        -600.0,
+        -500.0,
+        -499.5,
+        -250.5,
+        -1.0,
+        -0.0,
+        0.0,
+        5e-324,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        2.5,
+        7.0,
+        9.999,
+        10.0,
+        24.0,
+        24.5,
+        41.99,
+        42.0,
+        42.01,
+        48.0,
+        48.5,
+        49.0,
+        50.0,
+        96.0,
+        97.0,
+        250.25,
+        499.9,
+        1000.0,
+        2999.0,
+        3000.0,
+        4999.5,
+        29999.0,
+        30000.0,
+        59999.0,
+        60000.0,
+        1e300,
+        1.7e308,
+        f64::INFINITY,
+        3.0,
+        0.25,
+    ];
+
+    /// What `t-digest-c` answers for `VALUES`, both extremes of the digest
+    /// and the value half way between them, on the digests of
+    /// `digests_match_a_reference_model_of_t_digest_c`. From the same
+    /// transliteration: `td_cdf`, called once for every value as TDIGEST.CDF
+    /// does. That model compresses the digest it reads; the digests here keep
+    /// their tail and must answer the same.
+    ///
+    /// The samples near the largest doubles are part of it. Between two
+    /// centroids that far apart the interpolation overflows, and the answer
+    /// is an infinity or NaN there as it is in Redis.
+    #[test]
+    fn cdfs_match_a_reference_model_of_t_digest_c() {
+        let expected: [(&str, u32, usize, u64); 32] = [
+            ("uniform", 1, 3_000, 0x126f_3cf5_95de_abcf),
+            ("uniform", 5, 5_000, 0x563a_e163_75d1_a15c),
+            ("uniform", 100, 30_000, 0x43b5_291e_2c2c_dd8a),
+            ("uniform", 1000, 60_000, 0xb363_494e_c741_909d),
+            ("ties", 1, 3_000, 0xdcd0_c5e2_d5cd_2723),
+            ("ties", 5, 5_000, 0xcd66_bd3f_9cda_56a3),
+            ("ties", 100, 30_000, 0x65ef_fe2e_80d8_4721),
+            ("ties", 1000, 60_000, 0x3654_e667_1d2d_4535),
+            ("mixed", 1, 3_000, 0x7056_90dd_2693_81e7),
+            ("mixed", 5, 5_000, 0x7005_3d82_da90_f492),
+            ("mixed", 100, 30_000, 0x9efd_1b35_1ddc_d16b),
+            ("mixed", 1000, 60_000, 0x2340_9eb7_ee89_4b41),
+            ("extreme", 1, 3_000, 0x90b6_57c5_821a_232c),
+            ("extreme", 5, 5_000, 0x9a76_ebb9_0015_70cf),
+            ("extreme", 100, 30_000, 0x3c93_eb87_9a9b_021a),
+            ("extreme", 1000, 60_000, 0xa0b2_b0cb_6053_5ce6),
+            ("ascending", 1, 3_000, 0xee6a_e4c0_7b5c_be46),
+            ("ascending", 5, 5_000, 0x4c2a_c442_bc73_138c),
+            ("ascending", 100, 30_000, 0xac05_5a23_525c_2b76),
+            ("ascending", 1000, 60_000, 0xa171_036c_a79f_a2d7),
+            ("descending", 1, 3_000, 0xd9d5_c26c_d85b_c4f3),
+            ("descending", 5, 5_000, 0xb6ca_0b2a_ea63_c00f),
+            ("descending", 100, 30_000, 0x7587_fbed_9b9a_2164),
+            ("descending", 1000, 60_000, 0x9335_6f9e_77e4_4f75),
+            ("constant", 1, 3_000, 0x00ab_2a74_404b_e565),
+            ("constant", 5, 5_000, 0x00ab_2a74_404b_e565),
+            ("constant", 100, 30_000, 0x00ab_2a74_404b_e565),
+            ("constant", 1000, 60_000, 0x00ab_2a74_404b_e565),
+            ("sawtooth", 1, 3_000, 0x4990_96c0_ce61_c6e6),
+            ("sawtooth", 5, 5_000, 0x30cb_6e99_767a_853c),
+            ("sawtooth", 100, 30_000, 0xb214_ea1d_fdb6_c6db),
+            ("sawtooth", 1000, 60_000, 0x98a9_11a5_35d1_e3ce),
+        ];
+        for (kind, compression, count, sum) in expected {
+            let digest = filled_with(kind, compression, count);
+            let before = encoded(&digest);
+            let mut asked = VALUES.to_vec();
+            asked.extend([digest.min, digest.max, (digest.min + digest.max) / 2.0]);
+            assert_eq!(
+                checksum_of(&digest.cdf(&asked)),
+                sum,
+                "{kind}, compression {compression}"
+            );
+            assert_eq!(
+                encoded(&digest),
+                before,
+                "{kind}, compression {compression}"
+            );
+        }
+        // The overflow the comment above speaks of.
+        let extreme = filled_with("extreme", 100, 30_000);
+        assert_eq!(extreme.cdf(&[24.5]), [f64::INFINITY]);
+    }
+
+    #[test]
+    fn cdf_of_the_example_in_the_redis_documentation() {
+        // TDIGEST.CREATE t COMPRESSION 1000, TDIGEST.ADD t 1 2 2 3 3 3 4 4 4 4
+        // 5 5 5 5 5, then TDIGEST.CDF t 0 1 2 3 4 5 6 as redis.io shows it:
+        // below 3 lie the three samples under it and half of the three at it.
+        let samples = [
+            1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0,
+        ];
+        let digest = digest_of(1000, &samples);
+        assert_eq!(
+            digest.cdf(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            [
+                0.0,
+                0.03333333333333333,
+                0.13333333333333333,
+                0.3,
+                0.5333333333333333,
+                0.8333333333333334,
+                1.0
+            ]
+        );
+        // Between two samples nothing is interpolated: all of the lower one
+        // and none of the upper one is below.
+        assert_eq!(
+            digest.cdf(&[0.5, 1.5, 2.5, 3.5, 4.5, 5.5]),
+            [0.0, 0.06666666666666667, 0.2, 0.4, 0.6666666666666666, 1.0]
+        );
+    }
+
+    #[test]
+    fn cdf_of_the_digests_in_the_redisbloom_tests() {
+        // `test_tdigest_cdf`: compression 500 and 1..=99. It expects 1 at
+        // about 0.01 and 99 at about 0.99, in the order asked.
+        let samples: Vec<f64> = (1..100).map(f64::from).collect();
+        let digest = digest_of(500, &samples);
+        assert_eq!(
+            digest.cdf(&[1.0, 99.0, 50.0, 0.0, 100.0, 1.5, 98.5]),
+            [
+                0.005050505050505051,
+                0.9949494949494949,
+                0.5,
+                0.0,
+                1.0,
+                0.010101010101010102,
+                0.98989898989899
+            ]
+        );
+        assert_eq!(
+            digest.cdf(&[99.0, 1.0]),
+            [0.9949494949494949, 0.005050505050505051]
+        );
+
+        // `test_tdigest_single_observation` (RedisBloom issue 870 replied
+        // NaN): half of the one sample is below it.
+        let single = digest_of(100, &[123.0]);
+        assert_eq!(single.cdf(&[100.0, 123.0, 200.0]), [0.0, 0.5, 1.0]);
+
+        // The digest of `test_tdigest_quantile`, whose 9,999 samples share
+        // 179 centroids: values between two of them are interpolated.
+        let samples: Vec<f64> = (1..10_000).map(|x| f64::from(x) * 0.01).collect();
+        let digest = digest_of(500, &samples);
+        assert_eq!(
+            digest.cdf(&[
+                0.01,
+                0.005,
+                1.0,
+                50.0,
+                95.0,
+                99.0,
+                99.99000000000001,
+                99.985,
+                100.0,
+                33.333
+            ]),
+            [
+                5.000500050005001e-05,
+                0.0,
+                0.009950995099509951,
+                0.49999999999999917,
+                0.9500450045004514,
+                0.9900490049004902,
+                0.9999499949995,
+                0.9998999899989999,
+                1.0,
+                0.33331333133313173
+            ]
+        );
+    }
+
+    #[test]
+    fn cdf_of_digests_with_few_samples() {
+        // An empty digest has no fraction to give, whatever is asked, and
+        // builds nothing to find that out.
+        let empty = TDigest::new(100).unwrap();
+        let fractions = empty.cdf(&[0.0, f64::NEG_INFINITY, f64::INFINITY]);
+        assert!(fractions.iter().all(|fraction| fraction.is_nan()));
+        assert_eq!(fractions.len(), 3);
+        assert_eq!(empty.cdf(&[]), [0.0; 0]);
+        assert!(empty.view.0.get().is_none());
+
+        let two = digest_of(100, &[123.0, -7.0]);
+        assert_eq!(
+            two.cdf(&[-8.0, -7.0, 0.0, 122.9, 123.0, 124.0]),
+            [0.0, 0.25, 0.5, 0.5, 0.75, 1.0]
+        );
+        let four = digest_of(100, &[40.0, 10.0, 30.0, 20.0]);
+        assert_eq!(
+            four.cdf(&[5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0]),
+            [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0]
+        );
+        // Samples of one value are centroids at one mean and count as one.
+        let same = digest_of(100, &[7.0, 7.0, 7.0]);
+        assert_eq!(same.cdf(&[6.0, 7.0, 8.0]), [0.0, 0.5, 1.0]);
+        // Zero and negative zero are the same value.
+        let zeros = digest_of(100, &[0.0, -0.0, 5.0]);
+        assert_eq!(
+            zeros.cdf(&[-0.0, 0.0, 5.0, -1.0]),
+            [
+                0.3333333333333333,
+                0.3333333333333333,
+                0.8333333333333334,
+                0.0
+            ]
+        );
+    }
+
+    #[test]
+    fn cdf_is_exact_while_every_sample_is_a_centroid_of_its_own() {
+        // Up to about 240 samples at compression 1000 no two of them merge,
+        // and the estimate is the definition itself: the samples below the
+        // value and half of those equal to it.
+        for (seed, kind) in (1..).zip(["ties", "mixed", "uniform", "sawtooth", "constant"]) {
+            for count in [1, 2, 3, 50, 200] {
+                let (samples, least, most) = samples_and_extremes(kind, seed, count);
+                let digest = digest_of(1000, &samples);
+                let mut asked = samples.clone();
+                asked.extend(samples.iter().map(|sample| sample + 0.5));
+                asked.extend([least - 1.0, most + 1.0]);
+                for (value, fraction) in asked.iter().zip(digest.cdf(&asked)) {
+                    let below = samples.iter().filter(|sample| *sample < value).count();
+                    let equal = samples.iter().filter(|sample| *sample == value).count();
+                    let exact = (below as f64 + equal as f64 / 2.0) / count as f64;
+                    assert!(
+                        (fraction - exact).abs() < 1e-12,
+                        "{kind}, {count} samples, {value}: {fraction} for {exact}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cdf_rises_with_the_value_and_undoes_a_quantile() {
+        for kind in ["uniform", "ties", "mixed", "ascending", "sawtooth"] {
+            let digest = filled_with(kind, 100, 30_000);
+            let mut asked = VALUES.to_vec();
+            asked.extend([digest.min, digest.max]);
+            asked.sort_by(f64::total_cmp);
+            let fractions = digest.cdf(&asked);
+            assert!(
+                fractions.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{kind}: {fractions:?}"
+            );
+            assert_eq!((fractions[0], fractions[fractions.len() - 1]), (0.0, 1.0));
+            // Half of the samples at the smallest value lie below it, and half
+            // of those at the largest above it.
+            let ends = digest.cdf(&[digest.min, digest.max]);
+            assert!(ends[0] > 0.0 && ends[0] < 0.02, "{kind}: {ends:?}");
+            assert!(ends[1] < 1.0 && ends[1] > 0.98, "{kind}: {ends:?}");
+        }
+
+        // Where the samples do not repeat, the two estimates undo each other:
+        // the value at a fraction has that fraction of the samples below it.
+        let digest = filled_with("uniform", 100, 30_000);
+        let asked: Vec<f64> = (1..100).map(|percent| f64::from(percent) / 100.0).collect();
+        let back = digest.cdf(&digest.quantiles(&asked));
+        for (fraction, back) in asked.iter().zip(back) {
+            assert!(
+                (fraction - back).abs() < 1e-9,
+                "{fraction} came back {back}"
+            );
+        }
+    }
+
+    /// A digest whose nodes are all merged, in a state given node by node.
+    fn merged_digest(min: f64, max: f64, means: &[f64], weights: &[i64]) -> TDigest {
+        TDigest {
+            compression: 100,
+            min,
+            max,
+            merged_nodes: means.len() as u32,
+            total_compressions: 1,
+            merged_weight: weights.iter().sum(),
+            unmerged_weight: 0,
+            means: means.to_vec(),
+            weights: weights.to_vec(),
+            view: ViewCache::default(),
+        }
+    }
+
+    #[test]
+    fn cdf_of_outermost_centroids_that_stand_for_several_samples() {
+        // Samples added one at a time leave the smallest and the largest a
+        // centroid of their own, so the first and the last centroid of such a
+        // digest have weight 1. `td_cdf` also answers for outermost centroids
+        // that are heavier, and a snapshot may hold what it likes. The
+        // numbers are those of the reference model for this digest: 19
+        // samples from 1 to 21.
+        let digest = merged_digest(
+            1.0,
+            21.0,
+            &[3.0, 8.0, 8.0, 12.0, 15.0, 19.0],
+            &[4, 6, 2, 1, 1, 5],
+        );
+        let expected = [
+            (0.5, 0.0),
+            // The smallest sample itself: half of it.
+            (1.0, 0.02631578947368421),
+            // Between it and the mean of the first centroid.
+            (1.5, 0.06578947368421052),
+            (2.0, 0.07894736842105263),
+            (2.999, 0.10523684210526316),
+            (3.0, 0.10526315789473684),
+            // Between two centroids of several samples.
+            (5.0, 0.21052631578947367),
+            // Two centroids at one mean.
+            (8.0, 0.42105263157894735),
+            // A single sample to the right, then at it, then between two of
+            // them, then one to the left.
+            (10.0, 0.6052631578947368),
+            (12.0, 0.6578947368421053),
+            (13.5, 0.6842105263157895),
+            (15.0, 0.7105263157894737),
+            (17.0, 0.8026315789473685),
+            // The mean of the last centroid is taken for the largest sample,
+            // so here the answer is above the ones that follow it.
+            (19.0, 0.9736842105263158),
+            // Between the mean of the last centroid and the largest sample.
+            (19.5, 0.8881578947368421),
+            (20.0, 0.9078947368421053),
+            (21.0, 0.9736842105263158),
+            (22.0, 1.0),
+        ];
+        let (asked, fractions): (Vec<f64>, Vec<f64>) = expected.into_iter().unzip();
+        assert_eq!(digest.cdf(&asked), fractions);
+
+        // One centroid for several samples, and a run of equal means that
+        // reaches the end of the centroids.
+        let lone = merged_digest(2.0, 6.0, &[4.0], &[8]);
+        assert_eq!(
+            lone.cdf(&[1.0, 2.0, 3.0, 4.0, 6.0, 7.0]),
+            [0.0, 0.5, 0.5, 0.5, 0.5, 1.0]
+        );
+        let run = merged_digest(1.0, 9.0, &[1.0, 9.0, 9.0], &[1, 3, 2]);
+        assert_eq!(
+            run.cdf(&[1.0, 5.0, 9.0, 0.0, 10.0]),
+            [
+                0.08333333333333333,
+                0.2916666666666667,
+                0.5833333333333334,
+                0.0,
+                1.0
+            ]
+        );
+    }
+
+    #[test]
+    fn cdf_answers_as_t_digest_c_does_for_a_digest_no_command_builds() {
+        // Restoring a snapshot does not judge means and weights, so a query
+        // must get through whatever they are. What it answers is what the
+        // arithmetic of the C source gives.
+        let nan = f64::NAN;
+        let (low, high) = (f64::NEG_INFINITY, f64::INFINITY);
+        let weightless = merged_digest(1.0, 9.0, &[1.0, 5.0, 9.0], &[0, 0, 0]);
+        assert_eq!(
+            bits(&weightless.cdf(&[1.0, 3.0, 5.0, 9.0, 0.0, 10.0])),
+            bits(&[nan, nan, nan, low, 0.0, 1.0])
+        );
+        let odd = merged_digest(
+            -1e308,
+            1e308,
+            &[-1e308, nan, 3.0, high, 1e308],
+            &[1, 2, 3, 2, 1],
+        );
+        assert_eq!(
+            bits(&odd.cdf(&[-1e308, 0.0, 3.0, 4.0, 1e308, low, high])),
+            bits(&[
+                0.05555555555555555,
+                0.9444444444444444,
+                0.5,
+                0.5,
+                nan,
+                0.0,
+                1.0
+            ])
+        );
+        let infinite = merged_digest(low, high, &[low, 0.0, high], &[2, 2, 2]);
+        assert_eq!(
+            bits(&infinite.cdf(&[low, -1.0, 0.0, 1.0, high])),
+            bits(&[0.16666666666666666, nan, 0.5, 0.5, 0.9166666666666666])
+        );
+    }
+
+    #[test]
+    fn a_cdf_leaves_the_digest_as_it_is_and_shares_the_view_of_other_queries() {
+        let mut digest = filled_with("mixed", 100, 4_000);
+        let untouched = digest.clone();
+        assert!(digest.has_tail() && digest.view.0.get().is_none());
+
+        // The first query builds the centroids, whichever command it is, and
+        // the others read them.
+        let fractions = digest.cdf(&VALUES);
+        let view: *const MergedView = &**digest.view.0.get().unwrap();
+        assert_eq!(bits(&digest.cdf(&VALUES)), bits(&fractions));
+        digest.quantiles(&ASKED);
+        assert!(std::ptr::eq(&**digest.view.0.get().unwrap(), view));
+        assert_eq!(encoded(&digest), encoded(&untouched));
+        assert!(digest.has_tail());
+
+        // The answer is the one `t-digest-c` gives, which compresses first.
+        let mut compressed = untouched.clone();
+        compressed.compress();
+        assert_eq!(bits(&compressed.cdf(&VALUES)), bits(&fractions));
+        assert!(compressed.view.0.get().is_none());
+
+        // A write drops the centroids and the next answer counts the sample.
+        assert_eq!(digest.cdf(&[1e9]), [1.0]);
+        digest.add(2e9).unwrap();
+        assert!(digest.view.0.get().is_none());
+        assert_eq!(digest.cdf(&[1e9]), [4_000.0 / 4_001.0]);
+
+        // Asked in any order between writes, a digest answers like one that
+        // was never asked, and goes on to hold the same nodes.
+        let mut rng = Rng(4_242);
+        let mut pattern = Rng(17);
+        let mut queried = TDigest::new(5).unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..600 {
+            let value = rng.unit() * 100.0 - 50.0;
+            samples.push(value);
+            queried.add(value).unwrap();
+            for _ in 0..pattern.next() % 3 {
+                let fresh = digest_of(5, &samples);
+                assert_eq!(
+                    bits(&queried.cdf(&VALUES)),
+                    bits(&fresh.cdf(&VALUES)),
+                    "after {} samples",
+                    samples.len()
+                );
+            }
+        }
+        assert_eq!(encoded(&queried), encoded(&digest_of(5, &samples)));
     }
 }
