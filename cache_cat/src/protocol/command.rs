@@ -140,6 +140,7 @@ use crate::protocol::string::setnx::SetNxCommand;
 use crate::protocol::tdigest::tdigest_add::TDigestAddCommand;
 use crate::protocol::tdigest::tdigest_cdf::TDigestCdfCommand;
 use crate::protocol::tdigest::tdigest_create::TDigestCreateCommand;
+use crate::protocol::tdigest::tdigest_info::TDigestInfoCommand;
 use crate::protocol::tdigest::tdigest_max::TDigestMaxCommand;
 use crate::protocol::tdigest::tdigest_merge::TDigestMergeCommand;
 use crate::protocol::tdigest::tdigest_min::TDigestMinCommand;
@@ -526,6 +527,7 @@ impl CommandFactory {
         factory.register("TDIGEST.MIN", TDigestMinCommand);
         factory.register("TDIGEST.MAX", TDigestMaxCommand);
         factory.register("TDIGEST.CDF", TDigestCdfCommand);
+        factory.register("TDIGEST.INFO", TDigestInfoCommand);
         // Stream
         factory.register("XADD", XAddCommand);
         factory.register("XREAD", XReadCommand);

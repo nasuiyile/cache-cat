@@ -45,6 +45,7 @@ const MIN_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.min' comman
 const MAX_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.max' command\r\n";
 const CDF_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.cdf' command\r\n";
 const BAD_CDF: &str = "-ERR T-Digest: error parsing cdf\r\n";
+const INFO_ARITY: &str = "-ERR wrong number of arguments for 'tdigest.info' command\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -150,6 +151,44 @@ fn quantiles(cache: &MyCache, key: &str, fractions: &[f64]) -> Vec<f64> {
 /// TDIGEST.CDF of `key` on the lease-read path, as numbers.
 fn cdf(cache: &MyCache, key: &str, values: &[f64]) -> Vec<f64> {
     query(cache, "TDIGEST.CDF", key, values)
+}
+
+/// The numbers of a TDIGEST.INFO reply in its order: compression, capacity,
+/// merged and unmerged nodes, merged and unmerged weight, observations,
+/// compressions and memory.
+fn info_numbers(reply: Value) -> [i64; 9] {
+    let Value::Map(fields) = reply else {
+        panic!("not a TDIGEST.INFO reply: {reply:?}");
+    };
+    let numbers = fields
+        .into_iter()
+        .map(|(_, number)| match number {
+            Value::Integer(number) => number,
+            other => panic!("{other:?} is not an integer"),
+        })
+        .collect::<Vec<_>>();
+    numbers.try_into().unwrap()
+}
+
+/// TDIGEST.INFO of `key` on the lease-read path, as numbers.
+fn info(cache: &MyCache, key: &str) -> [i64; 9] {
+    info_numbers(run(cache, &["TDIGEST.INFO", key]))
+}
+
+/// What TDIGEST.INFO answers for a digest.
+fn info_of(digest: &TDigest) -> [i64; 9] {
+    let info = digest.info();
+    [
+        i64::from(info.compression),
+        i64::from(info.capacity),
+        i64::from(info.merged_nodes),
+        i64::from(info.unmerged_nodes),
+        info.merged_weight,
+        info.unmerged_weight,
+        info.observations,
+        info.total_compressions as i64,
+        info.memory_usage as i64,
+    ]
 }
 
 /// TDIGEST.MIN and TDIGEST.MAX of `key` on the lease-read path, as numbers.
@@ -3400,4 +3439,389 @@ fn tdigest_cdf_never_observes_a_write_in_progress() {
     assert_eq!(bytes(&stored(&cache, "t")), bytes(&expected));
     let asked = [0.0, 1_500.5, 3_000.5, 6_000.0];
     assert_eq!(cdf(&cache, "t", &asked), expected.cdf(&asked));
+}
+
+#[test]
+fn tdigest_info_reports_the_stored_digest_and_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    // The example in the Redis documentation. Its page shows 9768 bytes of
+    // memory, from releases that counted a pointer where RedisBloom now
+    // counts the 80 bytes of the digest itself.
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "t"])), "+OK\r\n");
+    let args = ["TDIGEST.ADD", "t", "1", "2", "3", "4", "5"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["PEXPIRE", "t", "100000"])), ":1\r\n");
+    let (ttl, before) = digest(&cache, "t").unwrap();
+    let usage = memory_usage(&cache, "t");
+
+    let fields = "+Compression\r\n:100\r\n+Capacity\r\n:610\r\n+Merged nodes\r\n:0\r\n\
+                  +Unmerged nodes\r\n:5\r\n+Merged weight\r\n:0\r\n+Unmerged weight\r\n:5\r\n\
+                  +Observations\r\n:5\r\n+Total compressions\r\n:0\r\n+Memory usage\r\n:9840\r\n";
+    // A map in RESP3, the same names and numbers as a flat array in RESP2.
+    assert_eq!(
+        both(&run(&cache, &["TDIGEST.INFO", "t"])),
+        [format!("*18\r\n{fields}"), format!("%9\r\n{fields}")]
+    );
+    assert_eq!(info(&cache, "t"), [100, 610, 0, 5, 0, 5, 5, 0, 9_840]);
+
+    // Reading it changed neither the digest nor its TTL, and built nothing
+    // beside it.
+    let (kept, after) = digest(&cache, "t").unwrap();
+    assert!(ttl.is_some() && kept == ttl);
+    assert_eq!(bytes(&after), bytes(&before));
+    assert_eq!(memory_usage(&cache, "t"), usage);
+
+    // `test_tdigest_create` of RedisBloom: the compression a digest was
+    // created with, 100 without one. Capacity and memory follow from it.
+    for compression in (100..1_000).step_by(100) {
+        let key = format!("c{compression}");
+        let args = [
+            "TDIGEST.CREATE",
+            &key,
+            "COMPRESSION",
+            &compression.to_string(),
+        ];
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+        let capacity = 6 * compression + 10;
+        assert_eq!(
+            info(&cache, &key),
+            [compression, capacity, 0, 0, 0, 0, 0, 0, 80 + 16 * capacity]
+        );
+    }
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "d"])), "+OK\r\n");
+    assert_eq!(info(&cache, "d"), [100, 610, 0, 0, 0, 0, 0, 0, 9_840]);
+
+    // `test_tdigest_info` of RedisBloom: 100 observations, and a memory that
+    // more samples do not change. Compressions have merged most of them.
+    let mut samples: Vec<f64> = (1..=100).map(f64::from).collect();
+    assert_eq!(
+        text(apply(&cache, add("d", &samples), 1_000, None)),
+        "+OK\r\n"
+    );
+    assert_eq!(info(&cache, "d"), [100, 610, 0, 100, 0, 100, 100, 0, 9_840]);
+    // RedisBloom has the nodes of the whole capacity by now and reports
+    // them. Here a digest holds only the nodes in use, so this node takes
+    // less than the reply says.
+    assert!(memory_usage(&cache, "d") < 9_840 / 2);
+    for sample in 1..=10_000 {
+        samples.push(f64::from(sample));
+        let reply = apply(&cache, add("d", &[f64::from(sample)]), 1_000, None);
+        assert_eq!(text(reply), "+OK\r\n");
+    }
+    let numbers = info(&cache, "d");
+    assert_eq!(numbers, info_of(&built(100, &samples)));
+    assert_eq!((numbers[6], numbers[8]), (10_100, 9_840));
+    assert_eq!(numbers[4] + numbers[5], 10_100);
+    // One sample a node in the tail, many a centroid before it.
+    assert_eq!(numbers[3], numbers[5]);
+    assert!(numbers[2] > 0 && numbers[2] < 100, "{numbers:?}");
+    assert!(numbers[7] > 15, "{numbers:?}");
+    assert!(numbers[2] + numbers[3] <= 610, "{numbers:?}");
+}
+
+#[test]
+fn tdigest_info_needs_a_digest_and_takes_the_key_alone() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["CF.ADD", "cuckoo", "a"])), ":1\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "t"])), "+OK\r\n");
+
+    assert_eq!(text(run(&cache, &["TDIGEST.INFO", "none"])), KEY_NOT_FOUND);
+    for key in ["text", "cuckoo"] {
+        assert_eq!(
+            text(run(&cache, &["TDIGEST.INFO", key])),
+            WRONG_TYPE,
+            "{key}"
+        );
+    }
+    // The argument count is checked before the key.
+    for key in ["t", "text", "none"] {
+        assert_eq!(
+            text(run(&cache, &["TDIGEST.INFO", key, "1"])),
+            INFO_ARITY,
+            "{key}"
+        );
+    }
+    assert_eq!(text(run(&cache, &["TDIGEST.INFO"])), INFO_ARITY);
+    assert_eq!(digest(&cache, "none"), None);
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+
+    // A digest that has expired is a missing key, by the clock of the read.
+    assert_eq!(text(run(&cache, &["PEXPIRE", "t", "100000"])), ":1\r\n");
+    let expiry = digest(&cache, "t").unwrap().0.unwrap();
+    let args = ["TDIGEST.INFO", "t"];
+    assert!(read_at(&cache, &args, expiry - 1).starts_with("*18\r\n+Compression\r\n:100\r\n"));
+    assert_eq!(read_at(&cache, &args, expiry), KEY_NOT_FOUND);
+}
+
+#[test]
+fn tdigest_info_shows_what_the_log_built_whatever_was_asked_since() {
+    let cache = MyCache::new(2).unwrap();
+    let args = ["TDIGEST.CREATE", "t", "COMPRESSION", "20"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    let samples: Vec<f64> = (0..500).map(|at| f64::from(at * 7919 % 211)).collect();
+    assert_eq!(
+        text(apply(&cache, add("t", &samples), 1_000, None)),
+        "+OK\r\n"
+    );
+    let before = info(&cache, "t");
+    assert_eq!(before, info_of(&built(20, &samples)));
+    assert!(before[3] > 0 && before[7] > 0, "{before:?}");
+
+    // In Redis each of these queries compresses the digest, and its master
+    // then reports no unmerged nodes and one more compression. Here they
+    // read centroids kept beside the digest, which MEMORY USAGE counts and
+    // TDIGEST.INFO does not: it answers what a Redis replica answers, which
+    // never saw the queries.
+    let usage = memory_usage(&cache, "t");
+    quantiles(&cache, "t", &[0.5]);
+    cdf(&cache, "t", &[100.0]);
+    extremes(&cache, "t");
+    assert!(memory_usage(&cache, "t") > usage);
+    assert_eq!(info(&cache, "t"), before);
+
+    // A merge is a write, and the digest it stores is the one RedisBloom
+    // builds: the example of the documentation has taken the first source
+    // in, compressed, and holds the second in its tail.
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "m1"])), "+OK\r\n");
+    assert_eq!(text(run(&cache, &["TDIGEST.CREATE", "m2"])), "+OK\r\n");
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.ADD", "m1", "10", "20"])),
+        "+OK\r\n"
+    );
+    assert_eq!(
+        text(run(&cache, &["TDIGEST.ADD", "m2", "30", "40"])),
+        "+OK\r\n"
+    );
+    let args = ["TDIGEST.MERGE", "m", "2", "m1", "m2"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+    assert_eq!(info(&cache, "m"), [100, 610, 2, 2, 2, 2, 4, 1, 9_840]);
+    // The sources were read, not compressed.
+    for key in ["m1", "m2"] {
+        assert_eq!(info(&cache, key), [100, 610, 0, 2, 0, 2, 2, 0, 9_840]);
+    }
+    // `test_tdigest_merge_itself` of RedisBloom: every merge of a digest
+    // into itself doubles what it counts.
+    for round in 1..=5 {
+        let args = ["TDIGEST.MERGE", "m", "1", "m"];
+        assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+        let numbers = info(&cache, "m");
+        assert_eq!(numbers[4] + numbers[5], 4 << round, "{numbers:?}");
+        assert_eq!(numbers[6], 4 << round, "{numbers:?}");
+    }
+}
+
+#[test]
+fn tdigest_info_inside_exec_and_lua_sees_the_writes_before_it() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    // Compression 1 has room for 16 nodes: the sixteenth sample merges the
+    // fifteen before it into three centroids.
+    let samples: Vec<String> = (1..=16).map(|sample| sample.to_string()).collect();
+    let mut add_sixteen = vec!["TDIGEST.ADD", "t"];
+    add_sixteen.extend(samples.iter().map(String::as_str));
+    let transaction = exec(&[
+        &["TDIGEST.INFO", "t"],
+        &["TDIGEST.CREATE", "t", "COMPRESSION", "1"],
+        &["TDIGEST.INFO", "t"],
+        &add_sixteen,
+        &["TDIGEST.INFO", "t"],
+        &["TDIGEST.INFO", "text"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    // Each info is a map of its own in RESP3 and eighteen elements in RESP2.
+    let [resp2, resp3] = both(&reply);
+    assert!(resp2.starts_with(&format!(
+        "*6\r\n{KEY_NOT_FOUND}+OK\r\n*18\r\n+Compression\r\n:1\r\n+Capacity\r\n:16\r\n"
+    )));
+    assert!(resp3.starts_with(&format!(
+        "*6\r\n{KEY_NOT_FOUND}+OK\r\n%9\r\n+Compression\r\n:1\r\n+Capacity\r\n:16\r\n"
+    )));
+    assert_eq!(resp2.matches("*18\r\n").count(), 2);
+    assert_eq!(resp3.matches("%9\r\n").count(), 2);
+    assert!(resp2.ends_with(WRONG_TYPE) && resp3.ends_with(WRONG_TYPE));
+    let Value::Array(Some(replies)) = reply else {
+        panic!("{reply:?}");
+    };
+    let numbers = [2, 4].map(|index| info_numbers(replies[index].clone()));
+    assert_eq!(numbers[0], [1, 16, 0, 0, 0, 0, 0, 0, 336]);
+    assert_eq!(numbers[1], [1, 16, 3, 1, 15, 1, 16, 1, 336]);
+
+    // A script reads the numbers by position and can decide on them: this
+    // one adds samples until the digest has been compressed three times.
+    let script = eval(
+        "local added = 0 \
+         while redis.call('TDIGEST.INFO', KEYS[1])[16] < 3 do \
+           redis.call('TDIGEST.ADD', KEYS[1], added) \
+           added = added + 1 \
+         end \
+         local info = redis.call('TDIGEST.INFO', KEYS[1]) \
+         return {added, info[2], info[4], info[6], info[8], info[10], info[12], info[14], \
+                 info[16], info[18]}",
+        &["t"],
+        &[],
+    );
+    let reply = apply(&cache, script, 20, None);
+    let after = stored(&cache, "t");
+    assert_eq!(after.total_compressions(), 3);
+    let added = after.observations() - 16;
+    let expected: String = std::iter::once(added)
+        .chain(info_of(&after))
+        .map(|number| format!(":{number}\r\n"))
+        .collect();
+    assert_eq!(text(reply), format!("*10\r\n{expected}"));
+    assert!(added > 12, "{added}");
+
+    let missing = eval(
+        "return redis.pcall('TDIGEST.INFO', KEYS[1])",
+        &["none"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, missing, 30, None)), KEY_NOT_FOUND);
+    assert_eq!(digest(&cache, "none"), None);
+}
+
+/// Adds samples computed from what TDIGEST.INFO reports and keeps the
+/// numbers in a string: writes that depend on every number that changes, and
+/// on the memory.
+const ADD_FROM_INFO: &str = "local i = redis.call('TDIGEST.INFO', KEYS[1]) \
+                             redis.call('TDIGEST.ADD', KEYS[1], i[6] + i[8] / 2, i[10] - i[12], \
+                               i[16] + i[18] / 100) \
+                             local seen = i[6] .. ':' .. i[8] .. ':' .. i[10] .. ':' .. i[12] \
+                               .. ':' .. i[14] .. ':' .. i[16] .. ':' .. i[18] \
+                             redis.call('SET', KEYS[2], seen) \
+                             return {i[6], i[8], i[10], i[12], i[14], i[16], i[18]}";
+
+#[tokio::test]
+async fn tdigest_info_in_the_log_agrees_on_replicas_whatever_they_hold_beside_the_digest() {
+    // What the script adds follows from the node counts, the weights, the
+    // compressions and the memory it read, so a replica that reported any of
+    // them differently would hold a different digest from then on. The
+    // replicas differ in everything that is local: `plain` grows its arrays
+    // in place and has answered queries, `snapshotting` is in the snapshot
+    // `Start` phase and publishes an exact copy for every write, and a third
+    // is restored from that snapshot.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let create = command(&["TDIGEST.CREATE", "t", "COMPRESSION", "5"]);
+    for cache in [&plain, &snapshotting] {
+        assert_eq!(text(apply(cache, create.clone(), 1, None)), "+OK\r\n");
+        assert_eq!(
+            text(apply(cache, add("t", &[1.0, 2.0, 3.0]), 2, None)),
+            "+OK\r\n"
+        );
+    }
+    let scan = dump(&snapshotting).await;
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 2;
+    let mut answers = std::collections::HashSet::new();
+    let mut local_memory_differed = false;
+    for round in 0..300_u32 {
+        let operations = [
+            add("t", &[f64::from(round * 31 % 53), f64::from(round % 7)]),
+            eval(ADD_FROM_INFO, &["t", "seen"], &[]),
+        ];
+        for operation in operations {
+            clock += 1;
+            let expected = text(apply(&plain, operation.clone(), clock, None));
+            assert!(!expected.starts_with('-'), "{expected}");
+            // The plain replica also serves lease reads now and then.
+            if round % 3 == 0 {
+                quantiles(&plain, "t", &[0.5]);
+                cdf(&plain, "t", &[10.0]);
+            }
+            let reply = apply(
+                &snapshotting,
+                operation,
+                clock,
+                Some((&mut queue, &mut revision)),
+            );
+            assert_eq!(text(reply), expected, "round {round}");
+            answers.insert(expected);
+        }
+        assert_eq!(info(&plain, "t"), info(&snapshotting, "t"), "round {round}");
+        local_memory_differed |= memory_usage(&plain, "t") != memory_usage(&snapshotting, "t");
+    }
+    // The numbers kept changing, and what the two replicas had allocated was
+    // not the same on the way.
+    assert!(answers.len() > 250, "{}", answers.len());
+    assert!(local_memory_differed);
+    // The info itself is not recorded for the snapshot. The writes are: the
+    // samples of each round, and the samples and the string of each script.
+    assert_eq!(queue.len(), 900);
+
+    let restored = restore(&scan, &queue, clock).await;
+    let expected = stored(&plain, "t");
+    assert_eq!(expected.observations(), 3 + 300 * 5);
+    assert!(expected.total_compressions() > 20);
+    let seen = text(run(&plain, &["GET", "seen"]));
+    for (replica, cache) in [("snapshotting", &snapshotting), ("restored", &restored)] {
+        assert_eq!(bytes(&stored(cache, "t")), bytes(&expected), "{replica}");
+        assert_eq!(text(run(cache, &["GET", "seen"])), seen, "{replica}");
+        assert_eq!(info(cache, "t"), info_of(&expected), "{replica}");
+    }
+}
+
+#[test]
+fn tdigest_info_never_observes_a_write_in_progress() {
+    // A write appends nodes and counts them, and now and then compresses
+    // first, which rewrites the arrays and moves every count. A lease read
+    // runs beside the apply thread, and its nine numbers must describe one
+    // state of the digest: before a write or after it.
+    let cache = MyCache::new(2).unwrap();
+    let args = ["TDIGEST.CREATE", "t", "COMPRESSION", "10"];
+    assert_eq!(text(run(&cache, &args)), "+OK\r\n");
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let (mut observations, mut compressions) = (0, 0);
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    let numbers = info(&cache, "t");
+                    let [_, _, merged, unmerged, merged_weight, unmerged_weight, ..] = numbers;
+                    assert_eq!((numbers[0], numbers[1], numbers[8]), (10, 70, 1_200));
+                    assert_eq!(merged_weight + unmerged_weight, numbers[6], "{numbers:?}");
+                    // One sample a node in the tail; centroids for at least
+                    // one sample each, and none without samples.
+                    assert_eq!(unmerged, unmerged_weight, "{numbers:?}");
+                    assert!(merged <= merged_weight, "{numbers:?}");
+                    assert_eq!(merged == 0, merged_weight == 0, "{numbers:?}");
+                    assert!(merged + unmerged <= 70, "{numbers:?}");
+                    // No compression before the first tail was full, and
+                    // nothing merged without one.
+                    assert_eq!(numbers[7] == 0, merged == 0, "{numbers:?}");
+                    assert!(numbers[6] >= observations, "{numbers:?}");
+                    assert!(numbers[7] >= compressions, "{numbers:?}");
+                    (observations, compressions) = (numbers[6], numbers[7]);
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // The second half runs in the snapshot `Start` phase, where a write
+        // changes a copy and then publishes it.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        for step in 1..=6_000_u32 {
+            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let batch: Vec<f64> = (0..1 + step % 3).map(|at| f64::from(step + at)).collect();
+            let reply = apply(&cache, add("t", &batch), u64::from(step), snapshot);
+            assert_eq!(text(reply), "+OK\r\n", "{step}");
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    let samples: Vec<f64> = (1..=6_000_u32)
+        .flat_map(|step| (0..1 + step % 3).map(move |at| f64::from(step + at)))
+        .collect();
+    let expected = built(10, &samples);
+    assert_eq!(bytes(&stored(&cache, "t")), bytes(&expected));
+    assert_eq!(info(&cache, "t"), info_of(&expected));
+    assert_eq!(info(&cache, "t")[6], 12_000);
 }

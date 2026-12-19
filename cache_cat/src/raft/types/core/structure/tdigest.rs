@@ -64,6 +64,34 @@ pub enum TDigestError {
 /// this many nodes: the capacity of the smallest digest.
 const FIRST_NODE_ALLOCATION: usize = (CAPACITY_PER_COMPRESSION + CAPACITY_BASE) as usize;
 
+/// What RedisBloom counts for a digest apart from its nodes: the
+/// `td_histogram_t` of `t-digest-c` on a 64-bit platform.
+const REDIS_DIGEST_BYTES: u64 = 80;
+/// And for every node of the capacity: a mean and a weight of eight bytes
+/// each.
+const REDIS_NODE_BYTES: u64 = 16;
+
+/// The numbers TDIGEST.INFO reports, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TDigestInfo {
+    pub compression: u32,
+    /// Nodes the digest can hold.
+    pub capacity: u32,
+    /// Centroids the last compression left, and nodes added since.
+    pub merged_nodes: u32,
+    pub unmerged_nodes: u32,
+    /// Samples the merged centroids stand for, and samples in the tail.
+    pub merged_weight: i64,
+    pub unmerged_weight: i64,
+    /// Both weights together.
+    pub observations: i64,
+    /// Compressions since the digest was created or reset.
+    pub total_compressions: u64,
+    /// Bytes the digest occupies in RedisBloom (`TDigestMemUsage`), where
+    /// both node arrays are allocated in full from the start.
+    pub memory_usage: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedTDigest")]
 pub struct TDigest {
@@ -233,6 +261,33 @@ impl TDigest {
             stored
         } else {
             f64::NAN
+        }
+    }
+
+    /// The numbers TDIGEST.INFO reports. Each follows from replicated state
+    /// alone, so replicas agree on all of them.
+    ///
+    /// They describe the digest as the log made it. RedisBloom reads its
+    /// digest for them as it is too, but there the queries before have
+    /// compressed it: after one, Redis reports no unmerged nodes and one
+    /// more compression, where this still reports the tail.
+    ///
+    /// The memory is the number RedisBloom reports for a digest of this
+    /// compression. What this node has allocated is local, and less while
+    /// the arrays are still growing; `estimated_heap_usage` has that.
+    pub fn info(&self) -> TDigestInfo {
+        let capacity = self.capacity();
+        TDigestInfo {
+            compression: self.compression,
+            capacity,
+            merged_nodes: self.merged_nodes,
+            // At most `capacity()`, which fits.
+            unmerged_nodes: (self.means.len() - self.merged_nodes as usize) as u32,
+            merged_weight: self.merged_weight,
+            unmerged_weight: self.unmerged_weight,
+            observations: self.observations(),
+            total_compressions: self.total_compressions,
+            memory_usage: REDIS_DIGEST_BYTES + REDIS_NODE_BYTES * u64::from(capacity),
         }
     }
 
@@ -2994,5 +3049,128 @@ mod tests {
             }
         }
         assert_eq!(encoded(&queried), encoded(&digest_of(5, &samples)));
+    }
+
+    #[test]
+    fn info_reports_the_numbers_of_redisbloom() {
+        // A new digest of the default compression: the 80 bytes of
+        // `td_histogram_t` and 610 nodes of 16 bytes, which RedisBloom has
+        // allocated by now. Here no node is.
+        let digest = TDigest::new(TDIGEST_DEFAULT_COMPRESSION).unwrap();
+        let empty = TDigestInfo {
+            compression: 100,
+            capacity: 610,
+            merged_nodes: 0,
+            unmerged_nodes: 0,
+            merged_weight: 0,
+            unmerged_weight: 0,
+            observations: 0,
+            total_compressions: 0,
+            memory_usage: 9_840,
+        };
+        assert_eq!(digest.info(), empty);
+        assert_eq!(digest.estimated_heap_usage(), 0);
+
+        // The example in the Redis documentation: TDIGEST.ADD t 1 2 3 4 5.
+        let digest = digest_of(100, &[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let five = TDigestInfo {
+            unmerged_nodes: 5,
+            unmerged_weight: 5,
+            observations: 5,
+            ..empty
+        };
+        assert_eq!(digest.info(), five);
+
+        // Merged centroids stand for several samples each, the tail for one
+        // sample a node.
+        let info = filled().info();
+        assert_eq!((info.merged_nodes, info.unmerged_nodes), (2, 1));
+        assert_eq!((info.merged_weight, info.unmerged_weight), (7, 1));
+        assert_eq!((info.observations, info.total_compressions), (8, 3));
+
+        // Compression 1 has room for 16 nodes; 30 samples compress it twice.
+        let samples: Vec<f64> = (1..=30).map(f64::from).collect();
+        let small = TDigestInfo {
+            compression: 1,
+            capacity: 16,
+            merged_nodes: 4,
+            unmerged_nodes: 3,
+            merged_weight: 27,
+            unmerged_weight: 3,
+            observations: 30,
+            total_compressions: 2,
+            memory_usage: 336,
+        };
+        assert_eq!(digest_of(1, &samples).info(), small);
+
+        // The memory follows from the compression alone and grows with it,
+        // as `test_tdigest_info` of RedisBloom expects.
+        let sizes = [
+            (1, 336),
+            (100, 9_840),
+            (200, 19_440),
+            (500, 48_240),
+            (1000, 96_240),
+            (TDIGEST_MAX_COMPRESSION, 34_359_738_384),
+        ];
+        for (compression, memory) in sizes {
+            let mut digest = TDigest::new(compression).unwrap();
+            assert_eq!(digest.info().memory_usage, memory, "{compression}");
+            assert_eq!(digest.info().capacity, digest.capacity(), "{compression}");
+            for sample in 0..300 {
+                digest.add(f64::from(sample)).unwrap();
+            }
+            assert_eq!(digest.info().memory_usage, memory, "{compression}");
+        }
+    }
+
+    #[test]
+    fn info_does_not_depend_on_what_was_allocated_or_asked() {
+        let mut digest = filled_with("mixed", 100, 4_000);
+        let info = digest.info();
+        assert!(digest.has_tail());
+        assert_eq!(
+            (info.merged_nodes + info.unmerged_nodes) as usize,
+            digest.node_count()
+        );
+        assert_eq!(info.merged_weight + info.unmerged_weight, 4_000);
+        assert_eq!(info.observations, 4_000);
+        assert_eq!(i64::from(info.unmerged_nodes), info.unmerged_weight);
+        assert_eq!(info.total_compressions, digest.total_compressions());
+
+        // Queries build centroids beside the digest, which the memory of
+        // this node counts and the info does not.
+        let plain = digest.estimated_heap_usage();
+        digest.quantiles(&ASKED);
+        digest.cdf(&VALUES);
+        assert!(digest.estimated_heap_usage() > plain);
+        assert_eq!(digest.info(), info);
+
+        // Neither does spare room in the arrays show, nor its absence in a
+        // copy, as a write during a snapshot makes one, or in a digest
+        // restored from a snapshot.
+        digest.means.reserve_exact(1_000);
+        digest.weights.reserve_exact(1_000);
+        let copy = digest.clone();
+        let restored = decoded(&encoded(&digest)).unwrap();
+        assert!(copy.estimated_heap_usage() < plain);
+        assert!(digest.estimated_heap_usage() > plain + 6_000);
+        for digest in [&digest, &copy, &restored] {
+            assert_eq!(digest.info(), info);
+        }
+
+        // What a Redis master reports once it has been queried: there the
+        // query compressed the digest.
+        let mut compressed = digest.clone();
+        compressed.compress();
+        let queried = compressed.info();
+        assert_eq!((queried.unmerged_nodes, queried.unmerged_weight), (0, 0));
+        assert_eq!(queried.merged_weight, 4_000);
+        assert_eq!(queried.total_compressions, info.total_compressions + 1);
+        assert!(queried.merged_nodes < info.merged_nodes + info.unmerged_nodes);
+        assert_eq!(
+            (queried.observations, queried.capacity, queried.memory_usage),
+            (info.observations, info.capacity, info.memory_usage)
+        );
     }
 }

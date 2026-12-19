@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub mod tdigest_add;
 pub mod tdigest_cdf;
 pub mod tdigest_create;
+pub mod tdigest_info;
 pub mod tdigest_max;
 pub mod tdigest_merge;
 pub mod tdigest_min;
