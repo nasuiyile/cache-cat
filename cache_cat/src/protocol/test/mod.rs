@@ -36,3 +36,6 @@ mod cuckoo_tests;
 
 #[cfg(test)]
 mod tdigest_tests;
+
+#[cfg(test)]
+mod cms_tests;

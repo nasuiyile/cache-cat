@@ -185,6 +185,7 @@ mod tests {
     use crate::raft::types::core::mocha::bloom_filter::BloomObject;
     use crate::raft::types::core::mocha::core::MyCache;
     use crate::raft::types::core::mocha::request_handler::read_request;
+    use crate::raft::types::core::structure::count_min_sketch::CountMinSketch;
     use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
     use crate::raft::types::core::structure::scan_map::ScanMap;
     use crate::raft::types::core::structure::scan_set::ScanSet;
@@ -451,6 +452,12 @@ mod tests {
                 "tdigest",
                 ValueObject::TDigest(Arc::new(RwLock::new(TDigest::new(100).unwrap()))),
             ),
+            (
+                "sketch",
+                ValueObject::CountMin(Arc::new(RwLock::new(
+                    CountMinSketch::new(2000, 7, 4).unwrap(),
+                ))),
+            ),
         ];
         for (key, value) in values {
             cache.databases[0]
@@ -467,6 +474,7 @@ mod tests {
             ("stream", vec!["stream"]),
             ("MBbloomCF", vec!["cuckoo"]),
             ("TDIS-TYPE", vec!["tdigest"]),
+            ("CMSk-TYPE", vec!["sketch"]),
             ("none", vec![]),
             ("", vec![]),
             ("unknown", vec![]),

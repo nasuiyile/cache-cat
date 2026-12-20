@@ -14,6 +14,7 @@ pub mod zset;
 pub mod bf;
 pub mod bitmap;
 pub mod cf;
+pub mod cms;
 pub mod common;
 mod modules;
 pub mod pub_sub;

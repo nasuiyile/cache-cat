@@ -7,9 +7,9 @@
 //! configuration). The same commands therefore produce the same bytes on every
 //! replica and during snapshot replay.
 
+use super::byte_string;
 use crate::raft::types::core::mocha::bloom_filter::murmur_hash64a;
-use bytes::Bytes;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 /// RedisBloom reads these from runtime configuration (`cf-initial-size`,
 /// `cf-bucket-size`, `cf-max-iterations`, `cf-expansion-factor`). They are
@@ -106,7 +106,7 @@ pub struct CuckooFilter {
 struct SubFilter {
     num_buckets: u64,
     /// `num_buckets * bucket_size` one-byte fingerprints, bucket after bucket.
-    #[serde(with = "slot_bytes")]
+    #[serde(with = "byte_string")]
     slots: Vec<u8>,
 }
 
@@ -508,20 +508,6 @@ impl TryFrom<UncheckedCuckooFilter> for CuckooFilter {
             expansion: raw.expansion,
             filters: raw.filters,
         })
-    }
-}
-
-/// Writes a slot array as one byte string. The derived `Vec<u8>` encoding
-/// produces the same bytes but visits every element separately.
-mod slot_bytes {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(slots: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(slots)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        Bytes::deserialize(deserializer).map(Vec::from)
     }
 }
 

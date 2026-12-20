@@ -136,6 +136,20 @@ TDIGEST.MERGE builds a new digest and stores it at the destination. The destinat
 
 Restoration checks that both arrays have the same length, that this length does not exceed the capacity, and that the merged count does not exceed the length. A snapshot where they disagree is refused, rather than indexing out of bounds while a later log entry is applied. The means and weights themselves are not judged: merging centroids is floating-point arithmetic on samples that clients supply, and no value it can produce may keep a node from restoring its state. The clone a write makes during the snapshot `Start` phase copies the nodes in use, at most 16 bytes times the capacity.
 
+### Count-Min Sketch
+
+A count-min sketch is stored as `Arc<RwLock<CountMinSketch>>`, with the layout of RedisBloom's `cms.c`: `depth` rows of `width` counters, row after row in one contiguous array, each counter 1, 2, 4 or 8 bytes wide. Counters are kept in little-endian order, so the bytes of the array are the same on every platform, and they are the bytes RedisBloom holds on the platforms Redis runs on. A sketch keeps nothing besides this array, neither an index nor the items themselves, so it takes the memory it takes in Redis: width times depth times the counter width.
+
+The width, the depth, the counter width, the total count and every counter are replicated state. A sketch has no node-local layout that a restoring node could rebuild, and a snapshot stores it as it is. For every replica to get the same result from the same log entry:
+
+- RedisBloom replies with an out-of-memory error when it cannot allocate the array, which depends on the memory of the node. Here a fixed limit decides instead: a counter array holds at most 2^32 bytes, a larger one gets the same out-of-memory error, and nothing is allocated to find that out. The limit also keeps a row within the 2^32 counters that RedisBloom's 32-bit hash can reach. If an allocation within the limit still fails, the process terminates as it does for any other write, without a reply.
+- A creation command parses its arguments before it reaches the log. The log entry carries the resolved width, depth and counter width, and a replica never fills in a value of its own.
+- RedisBloom looks at the key before it checks the arguments after it, so an argument error is only reported when the key is free. Such an error is decided while parsing and travels in the log entry until the key has been looked at. A creation command with bad arguments therefore still costs a log entry, though it changes nothing and leaves no record in the snapshot delta. A key that holds a value is left as it is whatever its type, and the reply says that the key exists rather than WRONGTYPE, as in RedisBloom.
+
+Creation asks the allocator for one array that is already zeroed, as RedisBloom's `calloc` does, and does not pass over the counters. Pages the allocator takes fresh from the system are zero already: they need no clearing and occupy memory only once a counter in them is written. Memory the allocator reuses is cleared first, at a cost proportional to the array, on the apply thread. Redis pays the same on its main thread. `MEMORY USAGE` counts the array at its allocated capacity.
+
+The counter array is written to a snapshot as a single byte string. Restoration checks that its length is width times depth times the counter width and within the limit above. A snapshot where they disagree is refused, rather than indexing out of bounds while a later log entry is applied. Values are checked as RedisBloom checks them on load: the total count and every counter must be values a command could have left, since RedisBloom computes the room an increment has from both. Only an 8-byte counter can hold more than its maximum, `i64::MAX`, so only such a sketch is passed over once during restoration.
+
 ### Others
 
 It is known that Redis also supports bitmap, hyperloglog, Streams, Bitfield, etc. There are currently no plans to support them.

@@ -1,8 +1,10 @@
 use crate::raft::types::core::mocha::bloom_filter::BloomObject;
 use crate::raft::types::core::size_estimate::{
-    estimate_bloom_usage, estimate_cuckoo_usage, estimate_hash_usage, estimate_list_usage,
-    estimate_set_usage, estimate_tdigest_usage, estimate_zset_usage, estimated_bytes_heap_usage,
+    estimate_bloom_usage, estimate_count_min_usage, estimate_cuckoo_usage, estimate_hash_usage,
+    estimate_list_usage, estimate_set_usage, estimate_tdigest_usage, estimate_zset_usage,
+    estimated_bytes_heap_usage,
 };
+use crate::raft::types::core::structure::count_min_sketch::CountMinSketch;
 use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
 use crate::raft::types::core::structure::scan_set::ScanSet;
 use crate::raft::types::core::structure::json::JsonDocument;
@@ -53,6 +55,8 @@ pub enum ValueObject {
     Cuckoo(Arc<RwLock<CuckooFilter>>),
     #[serde(with = "rwlock_tdigest_serde")]
     TDigest(Arc<RwLock<TDigest>>),
+    #[serde(with = "rwlock_count_min_serde")]
+    CountMin(Arc<RwLock<CountMinSketch>>),
 }
 
 impl ValueObject {
@@ -71,6 +75,7 @@ impl ValueObject {
             Self::Json(value) => Self::Json(Arc::new(Mutex::new(value.lock().clone()))),
             Self::Cuckoo(value) => Self::Cuckoo(Arc::new(RwLock::new(value.read().clone()))),
             Self::TDigest(value) => Self::TDigest(Arc::new(RwLock::new(value.read().clone()))),
+            Self::CountMin(value) => Self::CountMin(Arc::new(RwLock::new(value.read().clone()))),
         }
     }
 
@@ -96,6 +101,7 @@ impl ValueObject {
             }
             ValueObject::Cuckoo(value) => estimate_cuckoo_usage(value),
             ValueObject::TDigest(value) => estimate_tdigest_usage(value),
+            ValueObject::CountMin(value) => estimate_count_min_usage(value),
         }
     }
 }
@@ -182,3 +188,5 @@ impl_mutex_serde!(mutex_json_serde, JsonDocument);
 impl_rwlock_serde!(rwlock_cuckoo_serde, CuckooFilter);
 
 impl_rwlock_serde!(rwlock_tdigest_serde, TDigest);
+
+impl_rwlock_serde!(rwlock_count_min_serde, CountMinSketch);

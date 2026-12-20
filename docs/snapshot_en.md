@@ -131,6 +131,8 @@ The full data of a cuckoo filter is its complete physical layout: the order of t
 
 The full data of a t-digest is its complete state: the compression, the extremes, both node arrays with their unmerged tail, the weights and the compression counter. The digest is not compressed before it is written; a restored node would otherwise hold centroids that the other nodes do not have. The centroids that queries and merges build beside a digest are local to a node and are not written. A merge is recorded as the digest it stored at its destination, like every command that reads several keys, so replay does not read the sources again. CAS replay runs the recorded commands on that state. Sorting and merging are deterministic, so the result is the digest live application built, also for a command that added only some of its samples before it failed. Snapshot tests must compare whole digests, not only query results.
 
+The full data of a count-min sketch is its complete state: the width, the depth, the counter width, the total count and the whole counter array, written as one byte string. No part of it is local to a node. CAS replay runs the recorded commands on that state, and a creation builds the same all-zero sketch that live application built. Snapshot tests must compare whole sketches, not only replies.
+
 `FLUSHDB` and `FLUSHALL` need a revision cutoff. During recovery they remove only values with revisions less than the flush revision. Values written after that flush may already be present in the full snapshot and must survive its replay. This traversal occurs only during snapshot recovery; ordinary flushes still clear the database directly.
 
 ## Local Revisions and Raft

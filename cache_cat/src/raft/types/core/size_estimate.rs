@@ -4,6 +4,7 @@
 //! 平均值外推；本项目没有 listpack/intset/quicklist 编码，不套用其阈值。
 
 use crate::raft::types::core::mocha::bloom_filter::BloomObject;
+use crate::raft::types::core::structure::count_min_sketch::CountMinSketch;
 use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
 use crate::raft::types::core::structure::sorted_set::SortedSet;
 use crate::raft::types::core::structure::tdigest::TDigest;
@@ -121,6 +122,11 @@ pub fn estimate_cuckoo_usage(value: &Arc<RwLock<CuckooFilter>>) -> usize {
 
 pub fn estimate_tdigest_usage(value: &Arc<RwLock<TDigest>>) -> usize {
     estimate_arc_allocation::<RwLock<TDigest>>().saturating_add(value.read().estimated_heap_usage())
+}
+
+pub fn estimate_count_min_usage(value: &Arc<RwLock<CountMinSketch>>) -> usize {
+    estimate_arc_allocation::<RwLock<CountMinSketch>>()
+        .saturating_add(value.read().estimated_heap_usage())
 }
 
 #[cfg(test)]
