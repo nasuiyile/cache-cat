@@ -8,6 +8,7 @@ use crate::protocol::cf::cf_add::CfAddReq;
 use crate::protocol::cf::cf_del::CfDelReq;
 use crate::protocol::cf::cf_reserve::CfReserveReq;
 use crate::protocol::cms::cms_initbydim::CmsInitByDimReq;
+use crate::protocol::cms::cms_initbyprob::CmsInitByProbReq;
 use crate::protocol::bitmap::setbit::SetBitReq;
 use crate::protocol::geo::geoadd::GeoAddReq;
 use crate::protocol::hash::hdel::HDelReq;
@@ -135,6 +136,7 @@ pub enum BaseOperation {
     TDigestAdd(TDigestAddReq),
     // cms
     CmsInitByDim(CmsInitByDimReq),
+    CmsInitByProb(CmsInitByProbReq),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

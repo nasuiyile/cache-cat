@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub mod cms_initbydim;
+pub mod cms_initbyprob;
 
 /// The reply of a command that creates a sketch when the key holds a value.
 /// RedisBloom only asks whether the key is empty, so a value of another type
@@ -38,6 +39,10 @@ pub enum InitError {
     InvalidCellSize,
     /// `NewCMSketch` gives no sketch for these dimensions.
     InsufficientMemory,
+    /// The error is not a number or not strictly between 0 and 1.
+    InvalidOverestimation,
+    /// The probability is not a number or not strictly between 0 and 1.
+    InvalidProbability,
 }
 
 impl InitError {
@@ -49,6 +54,8 @@ impl InitError {
             Self::UnknownArgument => "CMS: unknown argument",
             Self::InvalidCellSize => "CMS: CELL_SIZE must be 1, 2, 4 or 8",
             Self::InsufficientMemory => "CMS: Insufficient memory to create the key",
+            Self::InvalidOverestimation => "CMS: invalid overestimation value",
+            Self::InvalidProbability => "CMS: invalid prob value",
         }
     }
 }

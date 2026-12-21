@@ -245,6 +245,7 @@ impl fmt::Display for Request {
                 BaseOperation::TDigestCreate(req) => write!(f, "TDigestCreate: {}", req),
                 BaseOperation::TDigestAdd(req) => write!(f, "TDigestAdd: {}", req),
                 BaseOperation::CmsInitByDim(req) => write!(f, "CmsInitByDim: {}", req),
+                BaseOperation::CmsInitByProb(req) => write!(f, "CmsInitByProb: {}", req),
             },
             Operation::Redis(op) => match op {
                 RedisOperation::RedisSet(req) => write!(f, "RedisSet: {}", req),

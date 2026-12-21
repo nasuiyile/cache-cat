@@ -22,6 +22,7 @@ use crate::protocol::cf::cf_exists::CfExistsCommand;
 use crate::protocol::cf::cf_info::CfInfoCommand;
 use crate::protocol::cf::cf_reserve::CfReserveCommand;
 use crate::protocol::cms::cms_initbydim::CmsInitByDimCommand;
+use crate::protocol::cms::cms_initbyprob::CmsInitByProbCommand;
 use crate::protocol::connection::echo::EchoCommand;
 use crate::protocol::connection::ping::PingCommand;
 use crate::protocol::geo::geoadd::GeoAddCommand;
@@ -330,6 +331,7 @@ impl RaftCommandFactory {
         factory.register("TDIGEST.CDF", TDigestCdfCommand);
         factory.register("TDIGEST.INFO", TDigestInfoCommand);
         factory.register("CMS.INITBYDIM", CmsInitByDimCommand);
+        factory.register("CMS.INITBYPROB", CmsInitByProbCommand);
         factory
     }
 

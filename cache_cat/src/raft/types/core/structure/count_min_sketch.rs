@@ -28,6 +28,44 @@ pub fn is_valid_cell_size(cell_size: u8) -> bool {
     matches!(cell_size, 1 | 2 | 4 | 8)
 }
 
+/// `CMS_DimFromProb`: the width and depth RedisBloom gives a sketch that is
+/// asked for by its accuracy. `error` is how far above the true count an
+/// estimate may be, as a share of the total count, and `probability` is how
+/// often an estimate may exceed that. Both lie strictly between 0 and 1.
+///
+/// The result is the pair of `long long` values the command reads back, to be
+/// checked like dimensions a client gave: a depth of 0 is among them.
+///
+/// The width is one division. The depth takes two logarithms, and they must
+/// be the same on every node, because a script computes them on each replica.
+/// They come from the `libm` crate, which does not depend on the platform.
+/// RedisBloom calls the C library, whose results can differ in the last bit
+/// between platforms; that only matters where the quotient of the logarithms
+/// is within a rounding error of a whole number. As in RedisBloom, they are
+/// single-precision logarithms of the probability narrowed to a `float`, and
+/// they are divided in single precision.
+pub fn dimensions_from_probability(error: f64, probability: f64) -> (i64, i64) {
+    let width = (2.0 / error).ceil();
+    let depth = f64::from(libm::log10f(probability as f32) / libm::log10f(0.5)).ceil();
+    (stored_dimension(width), stored_dimension(depth))
+}
+
+/// What RedisBloom reads as a `long long` after it stored `value`, a `ceil`
+/// result, through a `size_t`.
+///
+/// Up to `i64::MAX` that is the value itself. Beyond it, and for an infinity,
+/// the C conversion either is undefined or gives a `size_t` that reads as a
+/// negative number. On the platforms Redis runs on the outcome is always
+/// below 1, so the command refuses the dimension; 0 stands for all of them.
+fn stored_dimension(value: f64) -> i64 {
+    // 2^63, the first value an `i64` cannot hold. A NaN fails the comparison.
+    if value < 9_223_372_036_854_775_808.0 {
+        value as i64
+    } else {
+        0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountMinError {
     /// A dimension is zero, or the counter width is not one RedisBloom has.
@@ -391,6 +429,108 @@ mod tests {
             sketch.cells[cell * 8 + 7] = 0x7f;
             assert_eq!(decoded(&encoded(&sketch)).unwrap(), sketch);
         }
+    }
+
+    #[test]
+    fn dimensions_follow_from_the_error_and_the_probability() {
+        // `ceil(2 / error)` counters in `ceil(log(probability) / log(1/2))`
+        // rows. The first line is the example of the RedisBloom documentation.
+        for (error, probability, dimensions) in [
+            (0.001, 0.01, (2000, 7)),
+            (0.01, 0.01, (200, 7)),
+            (0.1, 0.1, (20, 4)),
+            (0.05, 0.05, (40, 5)),
+            (0.3, 0.3, (7, 2)),
+            (0.5, 0.5, (4, 1)),
+            (0.999, 0.999, (3, 1)),
+            (1e-6, 1e-6, (2_000_000, 20)),
+            (1e-10, 1e-10, (20_000_000_000, 34)),
+        ] {
+            assert_eq!(
+                dimensions_from_probability(error, probability),
+                dimensions,
+                "{error} {probability}"
+            );
+        }
+        // No error below 1 gets by with two counters in a row, and a
+        // probability of a half or more needs a single row.
+        let next_to_one = 1.0 - f64::EPSILON / 2.0;
+        assert_eq!(dimensions_from_probability(next_to_one, 0.5), (3, 1));
+        assert_eq!(dimensions_from_probability(0.5, 0.75), (4, 1));
+        assert_eq!(dimensions_from_probability(0.5, 0.49), (4, 2));
+    }
+
+    #[test]
+    fn a_probability_that_is_a_power_of_one_half_gets_that_many_rows() {
+        // The quotient of the two logarithms is a whole number here, which is
+        // where a rounding error in either of them would add a row.
+        for rows in 1..=149 {
+            let probability = 2f64.powi(-rows);
+            assert_eq!(
+                dimensions_from_probability(0.5, probability),
+                (4, i64::from(rows)),
+                "2^-{rows}"
+            );
+        }
+        // Just beside a power, the count of rows moves as it should.
+        assert_eq!(dimensions_from_probability(0.5, 0.26).1, 2);
+        assert_eq!(dimensions_from_probability(0.5, 0.25).1, 2);
+        assert_eq!(dimensions_from_probability(0.5, 0.24).1, 3);
+    }
+
+    #[test]
+    fn the_probability_is_narrowed_to_a_float_before_its_logarithm_is_taken() {
+        // A probability that is 1 as a `float` asks for no row.
+        for probability in [0.99999999, 1.0 - f64::EPSILON / 2.0] {
+            assert_eq!(dimensions_from_probability(0.5, probability), (4, 0));
+        }
+        assert_eq!(dimensions_from_probability(0.5, 0.9999999), (4, 1));
+        // One that is 0 as a `float` has an infinite logarithm, and the row
+        // count RedisBloom reads back is below 1.
+        for probability in [1e-46, 1e-300, f64::MIN_POSITIVE, 5e-324] {
+            assert_eq!(dimensions_from_probability(0.5, probability), (4, 0));
+        }
+        // The smallest `float` there is, and the smallest normal one.
+        assert_eq!(dimensions_from_probability(0.5, 1e-45), (4, 149));
+        assert_eq!(
+            dimensions_from_probability(0.5, f64::from(f32::MIN_POSITIVE)),
+            (4, 126)
+        );
+        // Doubles that are the same `float` ask for the same rows.
+        let (near, nearer) = (0.010000000001, 0.009999999999);
+        assert_ne!(near, nearer);
+        assert_eq!(near as f32, nearer as f32);
+        assert_eq!(
+            dimensions_from_probability(0.5, near),
+            dimensions_from_probability(0.5, nearer)
+        );
+    }
+
+    #[test]
+    fn a_dimension_beyond_a_c_long_long_reads_as_zero() {
+        // 2 / 2^-62 is 2^63, one more than a `long long` holds.
+        let limit = 2f64.powi(-62);
+        assert_eq!(dimensions_from_probability(limit, 0.5), (0, 1));
+        // The next larger error gives the largest width a double can hold
+        // below that.
+        let within = limit * (1.0 + f64::EPSILON);
+        assert_eq!(
+            dimensions_from_probability(within, 0.5),
+            (i64::MAX - 2047, 1)
+        );
+        for error in [1e-19, 1e-100, f64::MIN_POSITIVE, 5e-324] {
+            assert_eq!(dimensions_from_probability(error, 0.5), (0, 1), "{error}");
+        }
+
+        assert_eq!(stored_dimension(-0.0), 0);
+        assert_eq!(stored_dimension(0.0), 0);
+        assert_eq!(stored_dimension(1.0), 1);
+        assert_eq!(stored_dimension(2f64.powi(62)), 1 << 62);
+        assert_eq!(stored_dimension(2f64.powi(63)), 0);
+        assert_eq!(stored_dimension(2f64.powi(64)), 0);
+        assert_eq!(stored_dimension(f64::MAX), 0);
+        assert_eq!(stored_dimension(f64::INFINITY), 0);
+        assert_eq!(stored_dimension(f64::NAN), 0);
     }
 
     #[test]
