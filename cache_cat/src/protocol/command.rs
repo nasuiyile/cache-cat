@@ -22,6 +22,7 @@ use crate::protocol::cf::cf_del::CfDelCommand;
 use crate::protocol::cf::cf_exists::CfExistsCommand;
 use crate::protocol::cf::cf_info::CfInfoCommand;
 use crate::protocol::cf::cf_reserve::CfReserveCommand;
+use crate::protocol::cms::cms_incrby::CmsIncrByCommand;
 use crate::protocol::cms::cms_initbydim::CmsInitByDimCommand;
 use crate::protocol::cms::cms_initbyprob::CmsInitByProbCommand;
 use crate::protocol::connection::auth::AuthCommand;
@@ -532,6 +533,7 @@ impl CommandFactory {
         factory.register("TDIGEST.INFO", TDigestInfoCommand);
         factory.register("CMS.INITBYDIM", CmsInitByDimCommand);
         factory.register("CMS.INITBYPROB", CmsInitByProbCommand);
+        factory.register("CMS.INCRBY", CmsIncrByCommand);
         // Stream
         factory.register("XADD", XAddCommand);
         factory.register("XREAD", XReadCommand);

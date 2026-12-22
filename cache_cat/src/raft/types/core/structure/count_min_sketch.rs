@@ -74,6 +74,69 @@ pub enum CountMinError {
     TooLarge,
 }
 
+/// Why the count of an item cannot be changed by an amount (`CMSStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncrementError {
+    /// The total count or one of the item's counters would pass its maximum.
+    Overflow,
+    /// The total count or one of the item's counters would go below zero.
+    Underflow,
+}
+
+/// The largest total count of a sketch. RedisBloom replies it as a signed
+/// 64-bit integer.
+const COUNT_MAX: u64 = i64::MAX as u64;
+
+/// `CMS_CELL_MAX`: the largest count a counter of this width holds. An 8-byte
+/// counter stops at `i64::MAX`, because an estimate is replied as a signed
+/// integer too.
+fn cell_max(cell_size: u8) -> u64 {
+    match cell_size {
+        8 => COUNT_MAX,
+        cell_size => (1 << (8 * u32::from(cell_size))) - 1,
+    }
+}
+
+/// `count` after it went down or up by `amount`, unless that takes it out of
+/// `0..=max`.
+fn moved(count: u64, amount: u64, down: bool, max: u64) -> Option<u64> {
+    if down {
+        count.checked_sub(amount)
+    } else {
+        count.checked_add(amount).filter(|count| *count <= max)
+    }
+}
+
+/// `MurmurHash2`: Austin Appleby's 32-bit hash, which he placed in the public
+/// domain, as RedisBloom's `deps/murmur2` has it. The item is read four bytes
+/// at a time as little-endian words, which is what the C code reads on the
+/// platforms Redis runs on.
+///
+/// The C function takes the length as an `int`. An argument is at most 512 MB
+/// here, as in Redis by default, so its length always fits one.
+fn murmur_hash2(data: &[u8], seed: u32) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+
+    let mut hash = seed ^ data.len() as u32;
+    let (words, tail) = data.as_chunks::<4>();
+    for word in words {
+        let mut k = u32::from_le_bytes(*word).wrapping_mul(M);
+        k ^= k >> 24;
+        hash = hash.wrapping_mul(M) ^ k.wrapping_mul(M);
+    }
+    // Up to three bytes are left; they go in as one shorter word.
+    if !tail.is_empty() {
+        let last = tail
+            .iter()
+            .rev()
+            .fold(0, |word, byte| (word << 8) | u32::from(*byte));
+        hash = (hash ^ last).wrapping_mul(M);
+    }
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(M);
+    hash ^ (hash >> 15)
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedCountMinSketch")]
 pub struct CountMinSketch {
@@ -141,6 +204,79 @@ impl CountMinSketch {
     /// The sum of every increment the sketch has taken.
     pub fn count(&self) -> u64 {
         self.count
+    }
+
+    /// `CMS_IncrBy`: changes the count of `item` by `value`, which may be
+    /// negative, and returns the new estimate: the smallest of the item's
+    /// counters, of which every row has one.
+    ///
+    /// An increment that would take the total count or any of those counters
+    /// out of its range changes nothing. The total count is looked at first.
+    /// The counters are then changed row after row, as RedisBloom does it, so
+    /// that an increment the sketch takes hashes the item once a row; when a
+    /// row refuses, the rows before it get their counts back.
+    pub fn incr_by(&mut self, item: &[u8], value: i64) -> Result<u64, IncrementError> {
+        let down = value < 0;
+        let amount = value.unsigned_abs();
+        let refused = if down {
+            IncrementError::Underflow
+        } else {
+            IncrementError::Overflow
+        };
+        let count = moved(self.count, amount, down, COUNT_MAX).ok_or(refused)?;
+        let cell_max = cell_max(self.cell_size);
+
+        let mut estimate = u64::MAX;
+        for row in 0..self.depth {
+            let cell = self.cell_of(item, row);
+            let Some(updated) = moved(self.cell(cell), amount, down, cell_max) else {
+                for row in 0..row {
+                    let cell = self.cell_of(item, row);
+                    let changed = self.cell(cell);
+                    let restored = if down {
+                        changed + amount
+                    } else {
+                        changed - amount
+                    };
+                    self.set_cell(cell, restored);
+                }
+                return Err(refused);
+            };
+            self.set_cell(cell, updated);
+            estimate = estimate.min(updated);
+        }
+        self.count = count;
+        Ok(estimate)
+    }
+
+    /// Where the counter of `item` in `row` is, counting the counters row
+    /// after row: the hash of the item, seeded with the row number, picks the
+    /// column.
+    ///
+    /// The size limit keeps the row number within the 32 bits of the seed,
+    /// and the result within the array.
+    fn cell_of(&self, item: &[u8], row: u64) -> usize {
+        let column = u64::from(murmur_hash2(item, row as u32)) % self.width;
+        (row * self.width + column) as usize
+    }
+
+    fn cell(&self, cell: usize) -> u64 {
+        match self.cell_size {
+            1 => u64::from(self.cells[cell]),
+            2 => u64::from(u16::from_le_bytes(self.cells.as_chunks().0[cell])),
+            4 => u64::from(u32::from_le_bytes(self.cells.as_chunks().0[cell])),
+            _ => u64::from_le_bytes(self.cells.as_chunks().0[cell]),
+        }
+    }
+
+    /// Stores a count that is within `cell_max` of the counter width.
+    fn set_cell(&mut self, cell: usize, count: u64) {
+        match self.cell_size {
+            1 => self.cells[cell] = count as u8,
+            2 => self.cells.as_chunks_mut().0[cell] = (count as u16).to_le_bytes(),
+            4 => self.cells.as_chunks_mut().0[cell] = (count as u32).to_le_bytes(),
+            _ => self.cells.as_chunks_mut().0[cell] = count.to_le_bytes(),
+        }
     }
 
     /// Heap owned by the sketch in this process: the counter array at its
@@ -531,6 +667,276 @@ mod tests {
         assert_eq!(stored_dimension(f64::MAX), 0);
         assert_eq!(stored_dimension(f64::INFINITY), 0);
         assert_eq!(stored_dimension(f64::NAN), 0);
+    }
+
+    /// The counters of a sketch, row after row.
+    fn counters(sketch: &CountMinSketch) -> Vec<u64> {
+        (0..(sketch.width * sketch.depth) as usize)
+            .map(|cell| sketch.cell(cell))
+            .collect()
+    }
+
+    #[test]
+    fn hash_is_the_32_bit_murmur_hash_2() {
+        // The test values Apache Kafka publishes for its own copy of the
+        // hash, which it seeds with 0x9747b28c.
+        for (data, hash) in [
+            (&b"21"[..], -973932308i32),
+            (b"foobar", -790332482),
+            (b"a-little-bit-long-string", -985981536),
+            (b"a-little-bit-longer-string", -1486304829),
+            (
+                b"lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8",
+                -58897971,
+            ),
+            (b"abc", 479470107),
+        ] {
+            assert_eq!(murmur_hash2(data, 0x9747b28c) as i32, hash, "{data:?}");
+        }
+        // Every count of bytes after the last whole word, with the seed of
+        // the first row.
+        for (data, hash) in [
+            (&b""[..], 0u32),
+            (b"a", 2456313694),
+            (b"ab", 446775395),
+            (b"abc", 324500635),
+            (b"abcd", 646393889),
+            (b"abcde", 1594468574),
+            (b"abcdef", 1271458169),
+            (b"abcdefg", 4188131059),
+            (b"abcdefgh", 69371878),
+        ] {
+            assert_eq!(murmur_hash2(data, 0), hash, "{data:?}");
+        }
+        // The seed is the row number, so every row has a hash of its own.
+        let rows = [2414502773, 197930586, 1907694736, 66259465, 1606532027];
+        for (row, hash) in (0..).zip(rows) {
+            assert_eq!(murmur_hash2(b"foo", row), hash, "row {row}");
+        }
+        assert_eq!(murmur_hash2(b"", 1), 1540447798);
+    }
+
+    #[test]
+    fn an_item_is_counted_in_one_counter_of_every_row() {
+        let mut sketch = CountMinSketch::new(20, 5, 4).unwrap();
+        assert_eq!(sketch.incr_by(b"foo", 3), Ok(3));
+        assert_eq!(sketch.count(), 3);
+        // The hash of each row, modulo the width, is the column.
+        let cells = [13, 20 + 6, 40 + 16, 60 + 5, 80 + 7];
+        for (cell, count) in counters(&sketch).into_iter().enumerate() {
+            assert_eq!(count, if cells.contains(&cell) { 3 } else { 0 }, "{cell}");
+        }
+        // The same counters again, and the estimate is the smallest of them.
+        assert_eq!(sketch.incr_by(b"foo", 15), Ok(18));
+        assert_eq!(counters(&sketch).iter().sum::<u64>(), 5 * 18);
+        assert_eq!(sketch.count(), 18);
+
+        // Any bytes are an item, none at all included.
+        let mut sketch = CountMinSketch::new(1000, 3, 4).unwrap();
+        assert_eq!(sketch.incr_by(b"", 4), Ok(4));
+        assert_eq!(sketch.incr_by(b"\0", 5), Ok(5));
+        assert_eq!(sketch.incr_by(b"\0\0", 6), Ok(6));
+        assert_eq!(sketch.incr_by(&[0xff; 9], 7), Ok(7));
+        assert_eq!(sketch.incr_by(b"", 0), Ok(4));
+        assert_eq!(sketch.count(), 22);
+        // The empty item hashes to 0 in the first row.
+        assert_eq!(sketch.cell(0), 4);
+    }
+
+    #[test]
+    fn estimates_are_the_ones_redisbloom_expects_of_itself() {
+        // `test_overflow` of RedisBloom's own tests: `b` and `c` share their
+        // counter in both rows of this narrow sketch, `a` and `d` do not.
+        let large = (1 << 31) - 1;
+        let mut sketch = CountMinSketch::new(5, 2, 4).unwrap();
+        let round = |sketch: &mut CountMinSketch| {
+            [(b"a", large), (b"b", 10), (b"c", 7), (b"d", 5)]
+                .map(|(item, value)| sketch.incr_by(item, value))
+        };
+        let estimates = |sketch: &mut CountMinSketch| {
+            [b"a", b"b", b"c", b"d"].map(|item| sketch.incr_by(item, 0).unwrap())
+        };
+        assert_eq!(round(&mut sketch), [Ok(2147483647), Ok(10), Ok(17), Ok(5)]);
+        assert_eq!(estimates(&mut sketch), [2147483647, 17, 17, 5]);
+        assert_eq!(round(&mut sketch), [Ok(4294967294), Ok(27), Ok(34), Ok(10)]);
+        assert_eq!(estimates(&mut sketch), [4294967294, 34, 34, 10]);
+        // A third round takes `a` past what four bytes hold. It is refused
+        // and the others go through.
+        let overflow = Err(IncrementError::Overflow);
+        assert_eq!(round(&mut sketch), [overflow, Ok(44), Ok(51), Ok(15)]);
+        assert_eq!(estimates(&mut sketch), [4294967294, 51, 51, 15]);
+        assert_eq!(sketch.count(), 2 * (2147483647 + 22) + 22);
+
+        // `test_smallset`: two items in a sketch of two by two counters.
+        let mut sketch = CountMinSketch::new(2, 2, 4).unwrap();
+        assert_eq!(sketch.incr_by(b"foo", 10), Ok(10));
+        assert_eq!(sketch.incr_by(b"bar", 42), Ok(42));
+        assert_eq!(sketch.incr_by(b"foo", 0), Ok(10));
+        assert_eq!(sketch.incr_by(b"bar", 0), Ok(42));
+        assert_eq!(sketch.count(), 52);
+    }
+
+    #[test]
+    fn a_counter_holds_what_its_width_allows() {
+        // A sketch of one counter counts exactly.
+        for (cell_size, maximum) in [
+            (1, u64::from(u8::MAX)),
+            (2, u64::from(u16::MAX)),
+            (4, u64::from(u32::MAX)),
+            (8, i64::MAX as u64),
+        ] {
+            assert_eq!(cell_max(cell_size), maximum);
+            let mut sketch = CountMinSketch::new(1, 1, cell_size).unwrap();
+            assert_eq!(sketch.incr_by(b"a", maximum as i64), Ok(maximum));
+            let full = sketch.clone();
+            // Nothing more fits, for this item or any other.
+            for item in [&b"a"[..], b"b", b""] {
+                for value in [1, 2, maximum as i64, i64::MAX] {
+                    assert_eq!(sketch.incr_by(item, value), Err(IncrementError::Overflow));
+                }
+            }
+            assert_eq!(sketch, full);
+            assert_eq!(sketch.count(), maximum);
+            assert_eq!(sketch.incr_by(b"a", 0), Ok(maximum));
+            // All of it can be taken out again.
+            assert_eq!(sketch.incr_by(b"a", -1), Ok(maximum - 1));
+            assert_eq!(sketch.incr_by(b"a", 1 - maximum as i64), Ok(0));
+            assert_eq!(sketch, CountMinSketch::new(1, 1, cell_size).unwrap());
+
+            // One step at a time ends at the same maximum.
+            let mut sketch = CountMinSketch::new(3, 2, cell_size).unwrap();
+            assert_eq!(sketch.incr_by(b"a", maximum as i64 - 1), Ok(maximum - 1));
+            assert_eq!(sketch.incr_by(b"a", 1), Ok(maximum));
+            assert_eq!(sketch.incr_by(b"a", 1), Err(IncrementError::Overflow));
+        }
+        // More than a counter can ever hold is refused outright.
+        let mut sketch = CountMinSketch::new(20, 5, 1).unwrap();
+        assert_eq!(sketch.incr_by(b"a", 256), Err(IncrementError::Overflow));
+        assert_eq!(sketch, CountMinSketch::new(20, 5, 1).unwrap());
+    }
+
+    #[test]
+    fn counters_are_stored_in_little_endian_order() {
+        let stored = |cell_size, value| {
+            let mut sketch = CountMinSketch::new(1, 2, cell_size).unwrap();
+            assert_eq!(sketch.incr_by(b"a", value), Ok(value as u64));
+            sketch.cells
+        };
+        assert_eq!(stored(1, 0x7f), [0x7f, 0x7f]);
+        assert_eq!(stored(2, 0x0102), [2, 1, 2, 1]);
+        assert_eq!(stored(4, 0x01020304), [4, 3, 2, 1, 4, 3, 2, 1]);
+        assert_eq!(
+            stored(8, 0x0102030405060708),
+            [8, 7, 6, 5, 4, 3, 2, 1, 8, 7, 6, 5, 4, 3, 2, 1]
+        );
+        // What a snapshot restores is counted on from where it was.
+        let mut sketch = decoded(&encoded(&filled())).unwrap();
+        assert_eq!(counters(&sketch)[..8], [0, 7, 0, 0, 0, 0, 2, 0]);
+        assert_eq!(counters(&sketch)[11], 0xffff);
+        sketch.set_cell(1, 0x1234);
+        assert_eq!(sketch.cells[2..4], [0x34, 0x12]);
+        assert_eq!(sketch.cell(1), 0x1234);
+    }
+
+    #[test]
+    fn a_negative_increment_takes_a_count_back_down() {
+        let mut sketch = CountMinSketch::new(1000, 5, 4).unwrap();
+        assert_eq!(sketch.incr_by(b"a", 100), Ok(100));
+        assert_eq!(sketch.incr_by(b"a", -40), Ok(60));
+        assert_eq!(sketch.count(), 60);
+        assert_eq!(sketch.incr_by(b"a", -60), Ok(0));
+        assert_eq!(sketch.count(), 0);
+        assert_eq!(sketch, CountMinSketch::new(1000, 5, 4).unwrap());
+        // Zero changes nothing and tells the estimate.
+        assert_eq!(sketch.incr_by(b"a", 0), Ok(0));
+
+        assert_eq!(sketch.incr_by(b"a", 10), Ok(10));
+        let before = sketch.clone();
+        let underflow = Err(IncrementError::Underflow);
+        // One more than was added, an item that never was added, and more
+        // than the whole sketch has counted.
+        assert_eq!(sketch.incr_by(b"a", -11), underflow);
+        assert_eq!(sketch.incr_by(b"never added", -1), underflow);
+        assert_eq!(sketch.incr_by(b"a", -1_000_000), underflow);
+        // `i64::MIN` has no positive counterpart; it is an amount like any
+        // other that is too large.
+        assert_eq!(sketch.incr_by(b"a", i64::MIN), underflow);
+        assert_eq!(sketch.incr_by(b"a", i64::MIN + 1), underflow);
+        assert_eq!(sketch, before);
+        // A refusal does not stop what comes after it.
+        assert_eq!(sketch.incr_by(b"b", 3), Ok(3));
+        assert_eq!(sketch.incr_by(b"a", -4), Ok(6));
+        assert_eq!(sketch.count(), 9);
+    }
+
+    #[test]
+    fn the_total_count_stops_at_the_largest_signed_integer() {
+        // `test_total_count_overflow`: the counter of another item is empty,
+        // but the sketch as a whole has no room left.
+        let mut sketch = CountMinSketch::new(100, 1, 8).unwrap();
+        assert_eq!(sketch.incr_by(b"a", i64::MAX), Ok(i64::MAX as u64));
+        let other = (0..1000)
+            .map(|number| format!("x{number}").into_bytes())
+            .find(|item| sketch.incr_by(item, 0) == Ok(0))
+            .unwrap();
+        let before = sketch.clone();
+        assert_eq!(sketch.incr_by(&other, 1), Err(IncrementError::Overflow));
+        assert_eq!(
+            sketch.incr_by(&other, i64::MAX),
+            Err(IncrementError::Overflow)
+        );
+        assert_eq!(sketch, before);
+        assert_eq!(sketch.count(), i64::MAX as u64);
+        // Every row adds up to the total count, so a sketch of narrower
+        // counters does not get near that limit.
+        let mut sketch = CountMinSketch::new(4, 2, 1).unwrap();
+        for item in [&b"a"[..], b"b", b"c", b"d", b"e", b"f"] {
+            assert!(sketch.incr_by(item, 40).is_ok());
+        }
+        assert_eq!(sketch.count(), 240);
+        for row in counters(&sketch).chunks(4) {
+            assert_eq!(row.iter().sum::<u64>(), 240);
+        }
+    }
+
+    #[test]
+    fn a_refused_increment_leaves_every_counter_as_it_was() {
+        // `test_incrby_rejection_undoes_partial_writes`: four rows of two
+        // 1-byte counters, where `a` meets `filler` in one of the rows.
+        let mut sketch = CountMinSketch::new(2, 4, 1).unwrap();
+        assert_eq!(sketch.incr_by(b"filler", 200), Ok(200));
+        let before = sketch.clone();
+        assert_eq!(sketch.incr_by(b"a", 100), Err(IncrementError::Overflow));
+        assert_eq!(sketch, before);
+        assert_eq!(sketch.incr_by(b"filler", 1), Ok(201));
+
+        // The same when a later row refuses, after the rows before it have
+        // been changed. One item shares only its last counter with `filler`,
+        // another only its first.
+        let empty = CountMinSketch::new(2, 4, 1).unwrap();
+        let shared_rows = |item: &[u8]| {
+            [0, 1, 2, 3].map(|row| empty.cell_of(item, row) == empty.cell_of(b"filler", row))
+        };
+        let find = |rows: [bool; 4]| {
+            (0..10_000)
+                .map(|number| format!("item{number}").into_bytes())
+                .find(|item| shared_rows(item) == rows)
+                .unwrap()
+        };
+        // Three rows take the increment before the last one is too full.
+        let last = find([false, false, false, true]);
+        // The first row has enough for the decrement; the second has nothing.
+        let first = find([true, false, false, false]);
+        for (item, value, error) in [
+            (last, 100, IncrementError::Overflow),
+            (first, -1, IncrementError::Underflow),
+        ] {
+            let mut sketch = empty.clone();
+            assert_eq!(sketch.incr_by(b"filler", 200), Ok(200));
+            let before = sketch.clone();
+            assert_eq!(sketch.incr_by(&item, value), Err(error));
+            assert_eq!(sketch, before);
+        }
     }
 
     #[test]

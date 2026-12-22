@@ -15,7 +15,9 @@ use crate::raft::types::core::value_object::ValueObject;
 use crate::raft::types::entry::base_operation::BaseOperation;
 use crate::raft::types::entry::request::{AtomicRequest, Operation, RedisOperation, Request};
 use bytes::Bytes;
+use parking_lot::RwLock;
 use std::io::Cursor;
+use std::sync::Arc;
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const KEY_EXISTS: &str = "-CMS: key already exists\r\n";
@@ -29,6 +31,12 @@ const INSUFFICIENT_MEMORY: &str = "-CMS: Insufficient memory to create the key\r
 const INITBYPROB_ARITY: &str = "-ERR wrong number of arguments for 'cms.initbyprob' command\r\n";
 const INVALID_ERROR: &str = "-CMS: invalid overestimation value\r\n";
 const INVALID_PROBABILITY: &str = "-CMS: invalid prob value\r\n";
+const KEY_NOT_FOUND: &str = "-CMS: key does not exist\r\n";
+const INCRBY_ARITY: &str = "-ERR wrong number of arguments for 'cms.incrby' command\r\n";
+const CANNOT_PARSE: &str = "-CMS: Cannot parse number\r\n";
+const INVALID_INCREMENT: &str = "-CMS: invalid increment\r\n";
+const OVERFLOW: &str = "-CMS: INCRBY overflow\r\n";
+const UNDERFLOW: &str = "-CMS: INCRBY underflow\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -115,6 +123,26 @@ fn sketch(cache: &MyCache, key: &str) -> Option<(Option<u64>, CountMinSketch)> {
 /// The sketch a creating command leaves for these dimensions.
 fn empty(width: u64, depth: u64, cell_size: u8) -> CountMinSketch {
     CountMinSketch::new(width, depth, cell_size).unwrap()
+}
+
+/// The sketch that counting these pairs in an empty one leaves. A pair the
+/// sketch refuses leaves it as it was.
+fn counted(width: u64, depth: u64, cell_size: u8, pairs: &[(&str, i64)]) -> CountMinSketch {
+    let mut sketch = empty(width, depth, cell_size);
+    for (item, value) in pairs {
+        let _ = sketch.incr_by(item.as_bytes(), *value);
+    }
+    sketch
+}
+
+/// The sketch at `key` as the cache holds it, and its snapshot version.
+fn held(cache: &MyCache, key: &str) -> (Arc<RwLock<CountMinSketch>>, u64) {
+    let entry = cache.databases[0].mocha.get_entry(key.as_bytes()).unwrap();
+    let version = entry.value.version;
+    let ValueObject::CountMin(sketch) = entry.value.data else {
+        panic!("{key} is not a count-min sketch");
+    };
+    (sketch, version)
 }
 
 async fn dump(cache: &MyCache) -> Vec<u8> {
@@ -1087,6 +1115,695 @@ async fn cms_initbyprob_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(expected[4], Some((None, empty(1000, 2, 2))));
     assert_eq!(expected[5], Some((None, empty(100, 7, 4))));
     assert_eq!(expected[6], None);
+    for (cut, full) in cuts.iter().enumerate() {
+        let restored = restore(full, &queue, cache.get_write_clock()).await;
+        let actual = keys.map(|key| sketch(&restored, key));
+        assert_eq!(actual, expected, "scan after operation {cut}");
+    }
+}
+
+#[test]
+fn cms_incrby_counts_each_pair_and_replies_the_new_estimates() {
+    let cache = MyCache::new(2).unwrap();
+    let create = ["CMS.INITBYDIM", "s", "1000", "5"];
+    assert_eq!(text(run(&cache, &create)), "+OK\r\n");
+    let reply = run(&cache, &["CMS.INCRBY", "s", "bar", "5", "baz", "42"]);
+    assert_eq!(reply.encode_proto(2), b"*2\r\n:5\r\n:42\r\n");
+    assert_eq!(reply.encode_proto(3), b"*2\r\n:5\r\n:42\r\n");
+    let mut pairs = vec![("bar", 5), ("baz", 42)];
+    assert_eq!(
+        sketch(&cache, "s"),
+        Some((None, counted(1000, 5, 4, &pairs)))
+    );
+
+    // One pair is an array of one. An item named again counts on from where
+    // the command left it.
+    assert_eq!(
+        text(run(&cache, &["CMS.INCRBY", "s", "foo", "1"])),
+        "*1\r\n:1\r\n"
+    );
+    let again = ["CMS.INCRBY", "s", "foo", "1", "bar", "1", "foo", "10"];
+    assert_eq!(text(run(&cache, &again)), "*3\r\n:2\r\n:6\r\n:12\r\n");
+    // A negative increment takes a count down, and zero only reads it.
+    let down = ["CMS.INCRBY", "s", "baz", "-40", "baz", "0", "foo", "-12"];
+    assert_eq!(text(run(&cache, &down)), "*3\r\n:2\r\n:2\r\n:0\r\n");
+    pairs.extend([("foo", 1), ("foo", 1), ("bar", 1), ("foo", 10)]);
+    pairs.extend([("baz", -40), ("foo", -12)]);
+    let (ttl, stored) = sketch(&cache, "s").unwrap();
+    assert_eq!(ttl, None);
+    assert_eq!(stored, counted(1000, 5, 4, &pairs));
+    assert_eq!(stored.count(), 8);
+    assert_eq!(text(run(&cache, &["TYPE", "s"])), "+CMSk-TYPE\r\n");
+
+    // `test_overflow` of RedisBloom's own tests, reply for reply: `b` and `c`
+    // share both of their counters in this narrow sketch.
+    let cache = MyCache::new(2).unwrap();
+    let create = ["CMS.INITBYDIM", "narrow", "5", "2"];
+    assert_eq!(text(run(&cache, &create)), "+OK\r\n");
+    let round = [
+        "CMS.INCRBY",
+        "narrow",
+        "a",
+        "2147483647",
+        "b",
+        "10",
+        "c",
+        "7",
+        "d",
+        "5",
+    ];
+    let replies = [
+        "*4\r\n:2147483647\r\n:10\r\n:17\r\n:5\r\n".to_string(),
+        "*4\r\n:4294967294\r\n:27\r\n:34\r\n:10\r\n".to_string(),
+        // `a` has no room for a third round; the other three go through.
+        format!("*4\r\n{OVERFLOW}:44\r\n:51\r\n:15\r\n"),
+    ];
+    for reply in replies {
+        assert_eq!(text(run(&cache, &round)), reply);
+    }
+    let read = [
+        "CMS.INCRBY",
+        "narrow",
+        "a",
+        "0",
+        "b",
+        "0",
+        "c",
+        "0",
+        "d",
+        "0",
+    ];
+    assert_eq!(
+        text(run(&cache, &read)),
+        "*4\r\n:4294967294\r\n:51\r\n:51\r\n:15\r\n"
+    );
+    let (_, stored) = sketch(&cache, "narrow").unwrap();
+    assert_eq!(stored.count(), 2 * (2147483647 + 22) + 22);
+
+    // The largest count there is, in a sketch of one 8-byte counter.
+    let create = ["CMS.INITBYDIM", "wide", "1", "1", "CELL_SIZE", "8"];
+    assert_eq!(text(run(&cache, &create)), "+OK\r\n");
+    let most = "9223372036854775807";
+    for (pair, reply) in [
+        (["a", most], format!("*1\r\n:{most}\r\n")),
+        (["a", "1"], format!("*1\r\n{OVERFLOW}")),
+        (["b", most], format!("*1\r\n{OVERFLOW}")),
+        (["b", "-1"], "*1\r\n:9223372036854775806\r\n".to_string()),
+        (["a", "-9223372036854775807"], format!("*1\r\n{UNDERFLOW}")),
+        (["a", "-9223372036854775806"], "*1\r\n:0\r\n".to_string()),
+    ] {
+        let increment = ["CMS.INCRBY", "wide", pair[0], pair[1]];
+        assert_eq!(text(run(&cache, &increment)), reply, "{pair:?}");
+    }
+    assert_eq!(sketch(&cache, "wide"), Some((None, empty(1, 1, 8))));
+}
+
+#[test]
+fn cms_incrby_keeps_the_ttl_and_does_not_revive_an_expired_sketch() {
+    let cache = MyCache::new(2).unwrap();
+    let create = command(&["CMS.INITBYDIM", "s", "64", "3", "CELL_SIZE", "2"]);
+    assert_eq!(text(apply(&cache, create, 1, None)), "+OK\r\n");
+    let expire = command(&["PEXPIRE", "s", "5000"]);
+    assert_eq!(text(apply(&cache, expire, 2, None)), ":1\r\n");
+    let count = || command(&["CMS.INCRBY", "s", "a", "3", "b", "4"]);
+    assert_eq!(text(apply(&cache, count(), 3, None)), "*2\r\n:3\r\n:4\r\n");
+    assert_eq!(
+        text(apply(&cache, count(), 5001, None)),
+        "*2\r\n:6\r\n:8\r\n"
+    );
+    let pairs = [("a", 6), ("b", 8)];
+    let stored = Some((Some(5002), counted(64, 3, 2, &pairs)));
+    assert_eq!(sketch(&cache, "s"), stored);
+
+    // Past the expiry the key is missing, to this command as to any other.
+    assert_eq!(text(apply(&cache, count(), 5002, None)), KEY_NOT_FOUND);
+    assert_eq!(sketch(&cache, "s"), None);
+    assert_eq!(text(run(&cache, &["EXISTS", "s"])), ":0\r\n");
+}
+
+#[test]
+fn cms_incrby_looks_at_the_key_before_it_reads_the_increments() {
+    let cache = MyCache::new(2).unwrap();
+    for (create, reply) in [
+        (&["SET", "text", "value"][..], "+OK\r\n"),
+        (&["RPUSH", "list", "a", "1"], ":2\r\n"),
+        (&["CF.RESERVE", "cuckoo", "100"], "+OK\r\n"),
+        (&["TDIGEST.CREATE", "digest"], "+OK\r\n"),
+        (&["CMS.INITBYDIM", "s", "100", "3"], "+OK\r\n"),
+    ] {
+        assert_eq!(text(run(&cache, create)), reply, "{create:?}");
+    }
+    let smallest = "-9223372036854775808";
+
+    // The number of arguments comes first, whatever the key holds.
+    for key in ["missing", "text", "s"] {
+        for pairs in [&[][..], &["a"], &["a", "1", "b"], &["a", "x", "b"]] {
+            let args = [&["CMS.INCRBY", key][..], pairs].concat();
+            assert_eq!(text(run(&cache, &args)), INCRBY_ARITY, "{args:?}");
+        }
+    }
+    assert_eq!(text(run(&cache, &["CMS.INCRBY"])), INCRBY_ARITY);
+
+    // Then the key: without a sketch no increment is looked at.
+    for pairs in [
+        &["a", "1"][..],
+        &["a", "x"],
+        &["a", smallest],
+        &["a", "1", "b", "x"],
+    ] {
+        let on = |key| [&["CMS.INCRBY", key][..], pairs].concat();
+        assert_eq!(
+            text(run(&cache, &on("missing"))),
+            KEY_NOT_FOUND,
+            "{pairs:?}"
+        );
+        for key in ["text", "list", "cuckoo", "digest"] {
+            assert_eq!(text(run(&cache, &on(key))), WRONG_TYPE, "{key} {pairs:?}");
+        }
+    }
+    assert_eq!(text(run(&cache, &["EXISTS", "missing"])), ":0\r\n");
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+    assert_eq!(text(run(&cache, &["LLEN", "list"])), ":2\r\n");
+
+    // On a sketch, the first increment that cannot be used is the reply, and
+    // nothing is counted, the pairs in front of it included.
+    for (pairs, reply) in [
+        (&["a", "x"][..], CANNOT_PARSE),
+        (&["a", ""], CANNOT_PARSE),
+        (&["a", "1.5"], CANNOT_PARSE),
+        (&["a", "+1"], CANNOT_PARSE),
+        (&["a", " 1"], CANNOT_PARSE),
+        (&["a", "9223372036854775808"], CANNOT_PARSE),
+        (&["a", smallest], INVALID_INCREMENT),
+        (&["a", "1", "b", "x"], CANNOT_PARSE),
+        (&["a", "1", "b", smallest], INVALID_INCREMENT),
+        (&["a", "x", "b", smallest], CANNOT_PARSE),
+        (&["a", smallest, "b", "x"], INVALID_INCREMENT),
+        (&["a", "1", "b", "2", "c", "three", "d", "4"], CANNOT_PARSE),
+    ] {
+        let args = [&["CMS.INCRBY", "s"][..], pairs].concat();
+        assert_eq!(text(run(&cache, &args)), reply, "{pairs:?}");
+    }
+    assert_eq!(sketch(&cache, "s"), Some((None, empty(100, 3, 4))));
+
+    // An increment the sketch refuses is not an error of the command: it is
+    // reported in the place of its pair.
+    let refused = ["CMS.INCRBY", "s", "a", "-1", "b", "4294967296", "c", "2"];
+    assert_eq!(
+        text(run(&cache, &refused)),
+        format!("*3\r\n{UNDERFLOW}{OVERFLOW}:2\r\n")
+    );
+    assert_eq!(
+        sketch(&cache, "s"),
+        Some((None, counted(100, 3, 4, &[("c", 2)])))
+    );
+}
+
+/// Counts the item and, once it has been seen three times, a marker too: what
+/// the script writes depends on an estimate it read.
+const COUNT_AND_MARK: &str = "local seen = redis.call('CMS.INCRBY', KEYS[1], ARGV[1], 1)[1] \
+                              if seen >= 3 then \
+                                redis.call('CMS.INCRBY', KEYS[1], 'frequent', seen) \
+                              end \
+                              return seen";
+
+#[test]
+fn cms_incrby_runs_inside_exec_and_lua() {
+    let cache = MyCache::new(2).unwrap();
+    let transaction = exec(&[
+        &["CMS.INCRBY", "s", "a", "1"],
+        &["CMS.INITBYDIM", "s", "50", "4", "CELL_SIZE", "1"],
+        &["CMS.INCRBY", "s", "a", "200", "b", "7"],
+        &["CMS.INCRBY", "s", "a", "100", "b", "-8", "b", "-7"],
+        &["CMS.INCRBY", "s", "a", "x"],
+        &["CMS.INCRBY", "s", "a", "0"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    let expected = format!(
+        "*6\r\n{KEY_NOT_FOUND}+OK\r\n*2\r\n:200\r\n:7\r\n*3\r\n{OVERFLOW}{UNDERFLOW}:0\r\n{CANNOT_PARSE}*1\r\n:200\r\n"
+    );
+    assert_eq!(String::from_utf8(reply.encode_proto(2)).unwrap(), expected);
+    assert_eq!(String::from_utf8(reply.encode_proto(3)).unwrap(), expected);
+    let mut pairs = vec![("a", 200), ("b", 7), ("b", -7)];
+    assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
+
+    // A script passes numbers as they are and gets the estimates as a table.
+    let script = eval(
+        "return redis.call('CMS.INCRBY', KEYS[1], 'c', 5, 'd', 6, 'c', -2)",
+        &["s"],
+        &[],
+    );
+    assert_eq!(
+        text(apply(&cache, script, 20, None)),
+        "*3\r\n:5\r\n:6\r\n:3\r\n"
+    );
+    // A pair the sketch refuses is an error table in its place. The call
+    // itself succeeds, so the script goes on.
+    let script = eval(
+        "local estimates = redis.call('CMS.INCRBY', KEYS[1], 'a', 100, 'e', 9) \
+         return {estimates[1].err, estimates[2]}",
+        &["s"],
+        &[],
+    );
+    assert_eq!(
+        text(apply(&cache, script, 30, None)),
+        "*2\r\n$20\r\nCMS: INCRBY overflow\r\n:9\r\n"
+    );
+    // Handed back as it is, the table is the reply a client gets directly.
+    let script = eval(
+        "return redis.call('CMS.INCRBY', KEYS[1], 'a', 100, 'e', 1)",
+        &["s"],
+        &[],
+    );
+    assert_eq!(
+        text(apply(&cache, script, 40, None)),
+        format!("*2\r\n{OVERFLOW}:10\r\n")
+    );
+    pairs.extend([("c", 5), ("d", 6), ("c", -2), ("e", 9), ("e", 1)]);
+    assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
+
+    // An error of the whole command is one the script can catch.
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    for (clock, script, key, reply) in [
+        (
+            50,
+            "return redis.pcall('CMS.INCRBY', KEYS[1], 'a', 1.5)",
+            "s",
+            CANNOT_PARSE,
+        ),
+        (
+            51,
+            "return redis.pcall('CMS.INCRBY', KEYS[1], 'a', -9223372036854775808)",
+            "s",
+            CANNOT_PARSE,
+        ),
+        (
+            52,
+            "return redis.pcall('CMS.INCRBY', KEYS[1], 'a', '-9223372036854775808')",
+            "s",
+            INVALID_INCREMENT,
+        ),
+        (
+            53,
+            "return redis.pcall('CMS.INCRBY', KEYS[1], 'a')",
+            "s",
+            INCRBY_ARITY,
+        ),
+        (
+            54,
+            "return redis.pcall('CMS.INCRBY', KEYS[1], 'a', 1)",
+            "none",
+            KEY_NOT_FOUND,
+        ),
+        (
+            55,
+            "return redis.pcall('CMS.INCRBY', KEYS[1], 'a', 1)",
+            "text",
+            WRONG_TYPE,
+        ),
+    ] {
+        let failing = eval(script, &[key], &[]);
+        assert_eq!(text(apply(&cache, failing, clock, None)), reply, "{script}");
+    }
+    assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
+
+    // What a script writes can depend on an estimate it has just read.
+    for (clock, seen) in [
+        (60, ":1\r\n"),
+        (61, ":2\r\n"),
+        (62, ":3\r\n"),
+        (63, ":4\r\n"),
+    ] {
+        let script = eval(COUNT_AND_MARK, &["s"], &["x"]);
+        assert_eq!(text(apply(&cache, script, clock, None)), seen);
+    }
+    pairs.extend([("x", 4), ("frequent", 3), ("frequent", 4)]);
+    assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
+}
+
+#[test]
+fn cms_incrby_writes_in_place_except_while_a_snapshot_scans() {
+    let cache = MyCache::new(2).unwrap();
+    let create = command(&["CMS.INITBYDIM", "s", "32", "3", "CELL_SIZE", "1"]);
+    assert_eq!(text(apply(&cache, create, 1, None)), "+OK\r\n");
+    let count = |pairs: &[&str]| command(&[&["CMS.INCRBY", "s"][..], pairs].concat());
+
+    // Normally the counters are changed where they are: an increment copies
+    // nothing, whatever the size of the sketch.
+    let (before, _) = held(&cache, "s");
+    let reply = apply(&cache, count(&["a", "200"]), 2, None);
+    assert_eq!(text(reply), "*1\r\n:200\r\n");
+    let (after, version) = held(&cache, "s");
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(version, 0);
+    assert_eq!(*after.read(), counted(32, 3, 1, &[("a", 200)]));
+
+    // In the `Start` phase the scan may be writing out the sketch it found.
+    // An increment leaves that one alone and counts in a copy, which becomes
+    // the value of the key under a version of its own.
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let scanned = after;
+    let reply = apply(
+        &cache,
+        count(&["a", "5", "b", "1"]),
+        3,
+        Some((&mut queue, &mut revision)),
+    );
+    assert_eq!(text(reply), "*2\r\n:205\r\n:1\r\n");
+    let (current, version) = held(&cache, "s");
+    assert!(!Arc::ptr_eq(&scanned, &current));
+    assert_eq!(*scanned.read(), counted(32, 3, 1, &[("a", 200)]));
+    let pairs = [("a", 205), ("b", 1)];
+    assert_eq!(*current.read(), counted(32, 3, 1, &pairs));
+    assert_eq!((version, queue.len()), (1, 1));
+
+    // A command that changed no counter keeps the value the key has: its
+    // copy is dropped, and neither a version nor a record is spent on it.
+    for pairs in [&["a", "100"][..], &["c", "-1"], &["a", "0", "b", "0"]] {
+        let reply = apply(&cache, count(pairs), 4, Some((&mut queue, &mut revision)));
+        assert!(matches!(reply, Value::Array(_)), "{reply:?}");
+        let (unchanged, version) = held(&cache, "s");
+        assert!(Arc::ptr_eq(&unchanged, &current));
+        assert_eq!((version, queue.len(), revision), (1, 1, 1));
+    }
+    assert_eq!(*current.read(), counted(32, 3, 1, &pairs));
+}
+
+#[test]
+fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
+    // One replica applies the log normally; the other is in the snapshot
+    // `Start` phase, where a write is recorded only if it changed something.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let smallest = "-9223372036854775808";
+
+    // Each operation with its reply and whether it changes anything.
+    let operations: Vec<(Operation, String, bool)> = vec![
+        (command(&["SET", "text", "value"]), "+OK\r\n".into(), true),
+        (
+            command(&["CMS.INCRBY", "s", "a", "1"]),
+            KEY_NOT_FOUND.into(),
+            false,
+        ),
+        (
+            command(&["CMS.INITBYDIM", "s", "16", "3", "CELL_SIZE", "1"]),
+            "+OK\r\n".into(),
+            true,
+        ),
+        (
+            command(&["CMS.INCRBY", "s", "a", "200", "b", "30", "a", "20"]),
+            "*3\r\n:200\r\n:30\r\n:220\r\n".into(),
+            true,
+        ),
+        // One pair is refused and the other counted: the command changed the
+        // sketch although its reply holds an error.
+        (
+            command(&["CMS.INCRBY", "s", "a", "36", "b", "-5"]),
+            format!("*2\r\n{OVERFLOW}:25\r\n"),
+            true,
+        ),
+        // Every pair refused, or zero: nothing changed.
+        (
+            command(&["CMS.INCRBY", "s", "a", "36", "never", "-1"]),
+            format!("*2\r\n{OVERFLOW}{UNDERFLOW}"),
+            false,
+        ),
+        (
+            command(&["CMS.INCRBY", "s", "a", "0", "b", "0"]),
+            "*2\r\n:220\r\n:25\r\n".into(),
+            false,
+        ),
+        // Up and down again by the same amount is still a write.
+        (
+            command(&["CMS.INCRBY", "s", "c", "9", "c", "-9"]),
+            "*2\r\n:9\r\n:0\r\n".into(),
+            true,
+        ),
+        // Bad increments reach the log, since the key decides the reply, but
+        // they count nothing on either replica.
+        (
+            command(&["CMS.INCRBY", "s", "a", "1", "b", "x"]),
+            CANNOT_PARSE.into(),
+            false,
+        ),
+        (
+            command(&["CMS.INCRBY", "s", "a", smallest]),
+            INVALID_INCREMENT.into(),
+            false,
+        ),
+        (
+            command(&["CMS.INCRBY", "text", "a", "x"]),
+            WRONG_TYPE.into(),
+            false,
+        ),
+        (
+            command(&["CMS.INCRBY", "none", "a", smallest]),
+            KEY_NOT_FOUND.into(),
+            false,
+        ),
+        (
+            exec(&[
+                &["CMS.INCRBY", "s", "d", "4"],
+                &["CMS.INCRBY", "s", "a", "100"],
+                &["CMS.INCRBY", "none", "a", "1"],
+                &["CMS.INCRBY", "s", "d", "-1", "a", "-20"],
+            ]),
+            format!("*4\r\n*1\r\n:4\r\n*1\r\n{OVERFLOW}{KEY_NOT_FOUND}*2\r\n:3\r\n:200\r\n"),
+            true,
+        ),
+        // The script writes a second time once its item has been seen often.
+        (eval(COUNT_AND_MARK, &["s"], &["d"]), ":4\r\n".into(), true),
+        (
+            eval(
+                "return redis.pcall('CMS.INCRBY', KEYS[1], 'd', 1)",
+                &["none"],
+                &[],
+            ),
+            KEY_NOT_FOUND.into(),
+            false,
+        ),
+        // A sketch made by accuracy counts like any other.
+        (
+            command(&["CMS.INITBYPROB", "fine", "0.01", "0.01"]),
+            "+OK\r\n".into(),
+            true,
+        ),
+        (
+            command(&["CMS.INCRBY", "fine", "a", "4294967295", "a", "1", "b", "7"]),
+            format!("*3\r\n:4294967295\r\n{OVERFLOW}:7\r\n"),
+            true,
+        ),
+    ];
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 0;
+    for (operation, expected, changes) in operations {
+        clock += 1;
+        assert_eq!(
+            text(apply(&plain, operation.clone(), clock, None)),
+            expected
+        );
+        let before = (queue.len(), revision);
+        let reply = text(apply(
+            &snapshotting,
+            operation,
+            clock,
+            Some((&mut queue, &mut revision)),
+        ));
+        assert_eq!(reply, expected);
+        // A command that counted nothing leaves no record and takes no
+        // revision.
+        assert_eq!(
+            (queue.len(), revision) != before,
+            changes,
+            "operation {clock}: {reply}"
+        );
+    }
+    // A script that fails half way keeps what it had counted until then, on
+    // both replicas alike.
+    let failing = eval(
+        "redis.call('CMS.INCRBY', KEYS[1], 'p', 2) \
+         return redis.call('CMS.INCRBY', KEYS[2], 'p', 2)",
+        &["s", "none"],
+        &[],
+    );
+    clock += 1;
+    let reply = text(apply(&plain, failing.clone(), clock, None));
+    assert!(reply.starts_with("-ERR"), "{reply}");
+    assert!(reply.contains("CMS: key does not exist"), "{reply}");
+    let recorded = queue.len();
+    let snapshot = Some((&mut queue, &mut revision));
+    assert_eq!(text(apply(&snapshotting, failing, clock, snapshot)), reply);
+    assert_eq!(queue.len(), recorded + 1);
+
+    // Each counting command is recorded as itself with the pairs it was
+    // given, the refused ones included: replaying it refuses them again.
+    let recorded = queue
+        .iter()
+        .filter_map(|delta| match &delta.request {
+            BaseOperation::CmsIncrBy(request) => {
+                Some(request.increments.as_ref().map(Vec::len).unwrap())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(recorded, [3, 2, 2, 1, 2, 1, 1, 3, 1]);
+
+    let pairs = [
+        ("a", 200),
+        ("b", 30),
+        ("a", 20),
+        ("b", -5),
+        ("d", 4),
+        ("d", -1),
+        ("a", -20),
+        ("d", 1),
+        ("frequent", 4),
+        ("p", 2),
+    ];
+    assert_eq!(sketch(&plain, "s"), Some((None, counted(16, 3, 1, &pairs))));
+    let pairs = [("a", 4294967295), ("b", 7)];
+    assert_eq!(
+        sketch(&plain, "fine"),
+        Some((None, counted(200, 7, 4, &pairs)))
+    );
+    for key in ["s", "fine", "none"] {
+        assert_eq!(sketch(&snapshotting, key), sketch(&plain, key), "{key}");
+    }
+    for key in ["s", "fine", "none", "text"] {
+        assert_eq!(
+            text(run(&snapshotting, &["TYPE", key])),
+            text(run(&plain, &["TYPE", key])),
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cms_incrby_snapshot_cas_replays_every_scan_cut() {
+    let cache = MyCache::new(2).unwrap();
+    let mut clock = 0;
+    let mut tick = || {
+        clock += 1;
+        clock
+    };
+    // Before the scan: a counted sketch that stays, one that is deleted
+    // during the scan, and one that expires during it.
+    for (setup, reply) in [
+        (
+            &["CMS.INITBYDIM", "old", "40", "3", "CELL_SIZE", "2"][..],
+            "+OK\r\n",
+        ),
+        (
+            &["CMS.INCRBY", "old", "a", "7", "b", "9"],
+            "*2\r\n:7\r\n:9\r\n",
+        ),
+        (
+            &["CMS.INITBYDIM", "gone", "8", "2", "CELL_SIZE", "1"],
+            "+OK\r\n",
+        ),
+        (&["CMS.INCRBY", "gone", "a", "3"], "*1\r\n:3\r\n"),
+        (&["CMS.INITBYDIM", "brief", "16", "2"], "+OK\r\n"),
+        (&["CMS.INCRBY", "brief", "a", "5"], "*1\r\n:5\r\n"),
+        (&["PEXPIRE", "brief", "100"], ":1\r\n"),
+    ] {
+        assert_eq!(text(apply(&cache, command(setup), tick(), None)), reply);
+    }
+
+    // Each operation and whether it changes anything.
+    let operations = [
+        (command(&["CMS.INCRBY", "old", "a", "1", "c", "300"]), true),
+        (command(&["CMS.INCRBY", "old", "a", "0"]), false),
+        (command(&["CMS.INCRBY", "old", "never", "-1"]), false),
+        // `a` has no room for this in two bytes; `b` is counted.
+        (
+            command(&["CMS.INCRBY", "old", "a", "65530", "b", "-2"]),
+            true,
+        ),
+        (command(&["CMS.INCRBY", "old", "a", "x"]), false),
+        (command(&["CMS.INCRBY", "absent", "a", "1"]), false),
+        (command(&["CMS.INCRBY", "brief", "a", "1", "b", "2"]), true),
+        (command(&["DEL", "gone"]), true),
+        (command(&["CMS.INCRBY", "gone", "a", "1"]), false),
+        (
+            command(&["CMS.INITBYDIM", "gone", "4", "4", "CELL_SIZE", "8"]),
+            true,
+        ),
+        (
+            command(&["CMS.INCRBY", "gone", "a", "5", "b", "6", "a", "-2"]),
+            true,
+        ),
+        (command(&["CMS.INITBYPROB", "fresh", "0.1", "0.1"]), true),
+        (
+            command(&["CMS.INCRBY", "fresh", "x", "1", "y", "2", "z", "3"]),
+            true,
+        ),
+        (
+            exec(&[
+                &["CMS.INCRBY", "old", "d", "11"],
+                &["CMS.INCRBY", "fresh", "x", "1"],
+                &["CMS.INCRBY", "old", "d", "0"],
+                &["CMS.INCRBY", "fresh", "y", "-3"],
+            ]),
+            true,
+        ),
+        (eval(COUNT_AND_MARK, &["fresh"], &["x"]), true),
+        (eval(COUNT_AND_MARK, &["fresh"], &["x"]), true),
+    ];
+
+    let mut cuts = vec![dump(&cache).await];
+    let mut queue = Vec::new();
+    let mut revision = 7;
+    for (operation, changes) in operations {
+        let before = (queue.len(), revision);
+        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
+        cuts.push(dump(&cache).await);
+    }
+    // `brief` has expired by now. Counting in it finds no key, and replaying
+    // what was counted before must not bring it back either.
+    while tick() < 400 {}
+    let late = command(&["CMS.INCRBY", "brief", "a", "1"]);
+    let before = (queue.len(), revision);
+    let reply = apply(&cache, late, tick(), Some((&mut queue, &mut revision)));
+    assert_eq!(text(reply), KEY_NOT_FOUND);
+    assert_eq!((queue.len(), revision), before);
+    cuts.push(dump(&cache).await);
+
+    let recorded = queue
+        .iter()
+        .filter(|delta| matches!(delta.request, BaseOperation::CmsIncrBy(_)))
+        .count();
+    assert_eq!(recorded, 11);
+
+    let keys = ["old", "gone", "brief", "fresh", "absent"];
+    let expected = keys.map(|key| sketch(&cache, key));
+    let old = [
+        ("a", 7),
+        ("b", 9),
+        ("a", 1),
+        ("c", 300),
+        ("b", -2),
+        ("d", 11),
+    ];
+    assert_eq!(expected[0], Some((None, counted(40, 3, 2, &old))));
+    let gone = [("a", 5), ("b", 6), ("a", -2)];
+    assert_eq!(expected[1], Some((None, counted(4, 4, 8, &gone))));
+    assert_eq!(expected[2], None);
+    let fresh = [
+        ("x", 1),
+        ("y", 2),
+        ("z", 3),
+        ("x", 1),
+        ("x", 1),
+        ("frequent", 3),
+        ("x", 1),
+        ("frequent", 4),
+    ];
+    assert_eq!(expected[3], Some((None, counted(20, 4, 4, &fresh))));
+    assert_eq!(expected[4], None);
     for (cut, full) in cuts.iter().enumerate() {
         let restored = restore(full, &queue, cache.get_write_clock()).await;
         let actual = keys.map(|key| sketch(&restored, key));

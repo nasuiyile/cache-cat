@@ -15,6 +15,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub mod cms_incrby;
 pub mod cms_initbydim;
 pub mod cms_initbyprob;
 
@@ -22,6 +23,10 @@ pub mod cms_initbyprob;
 /// RedisBloom only asks whether the key is empty, so a value of another type
 /// gets this reply too, not WRONGTYPE.
 const KEY_EXISTS: &str = "CMS: key already exists";
+
+/// The reply of every command that needs a sketch when the key is missing. A
+/// key of another type is WRONGTYPE instead.
+const KEY_NOT_FOUND: &str = "CMS: key does not exist";
 
 /// What is wrong with the arguments of a command that creates a sketch.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

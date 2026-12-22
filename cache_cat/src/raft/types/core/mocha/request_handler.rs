@@ -241,6 +241,7 @@ fn base_request_inner(
         BaseOperation::TDigestAdd(param) => my_cache.execute_compute(param, update),
         BaseOperation::CmsInitByDim(param) => my_cache.execute_compute(param, update),
         BaseOperation::CmsInitByProb(param) => my_cache.execute_compute(param, update),
+        BaseOperation::CmsIncrBy(param) => my_cache.execute_compute(param, update),
     }
 }
 

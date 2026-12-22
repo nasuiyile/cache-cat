@@ -7,6 +7,7 @@ use crate::protocol::bitmap::bitfield::BitFieldReq;
 use crate::protocol::cf::cf_add::CfAddReq;
 use crate::protocol::cf::cf_del::CfDelReq;
 use crate::protocol::cf::cf_reserve::CfReserveReq;
+use crate::protocol::cms::cms_incrby::CmsIncrByReq;
 use crate::protocol::cms::cms_initbydim::CmsInitByDimReq;
 use crate::protocol::cms::cms_initbyprob::CmsInitByProbReq;
 use crate::protocol::bitmap::setbit::SetBitReq;
@@ -137,6 +138,7 @@ pub enum BaseOperation {
     // cms
     CmsInitByDim(CmsInitByDimReq),
     CmsInitByProb(CmsInitByProbReq),
+    CmsIncrBy(CmsIncrByReq),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
