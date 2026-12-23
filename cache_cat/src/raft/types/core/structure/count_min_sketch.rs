@@ -249,6 +249,19 @@ impl CountMinSketch {
         Ok(estimate)
     }
 
+    /// `CMS_Query`: the estimate for `item`, which is the smallest of its
+    /// counters, of which every row has one.
+    ///
+    /// Other items that share a counter with it raise that counter, so the
+    /// estimate is never below what was counted for the item itself, unless
+    /// decrements took back more than that. An item that was never counted
+    /// reads whatever the items in its counters left there.
+    pub fn query(&self, item: &[u8]) -> u64 {
+        (0..self.depth).fold(u64::MAX, |estimate, row| {
+            estimate.min(self.cell(self.cell_of(item, row)))
+        })
+    }
+
     /// Where the counter of `item` in `row` is, counting the counters row
     /// after row: the hash of the item, seeded with the row number, picks the
     /// column.
@@ -753,27 +766,120 @@ mod tests {
             [(b"a", large), (b"b", 10), (b"c", 7), (b"d", 5)]
                 .map(|(item, value)| sketch.incr_by(item, value))
         };
-        let estimates = |sketch: &mut CountMinSketch| {
-            [b"a", b"b", b"c", b"d"].map(|item| sketch.incr_by(item, 0).unwrap())
-        };
+        let estimates =
+            |sketch: &CountMinSketch| [b"a", b"b", b"c", b"d"].map(|item| sketch.query(item));
         assert_eq!(round(&mut sketch), [Ok(2147483647), Ok(10), Ok(17), Ok(5)]);
-        assert_eq!(estimates(&mut sketch), [2147483647, 17, 17, 5]);
+        assert_eq!(estimates(&sketch), [2147483647, 17, 17, 5]);
         assert_eq!(round(&mut sketch), [Ok(4294967294), Ok(27), Ok(34), Ok(10)]);
-        assert_eq!(estimates(&mut sketch), [4294967294, 34, 34, 10]);
+        assert_eq!(estimates(&sketch), [4294967294, 34, 34, 10]);
         // A third round takes `a` past what four bytes hold. It is refused
         // and the others go through.
         let overflow = Err(IncrementError::Overflow);
         assert_eq!(round(&mut sketch), [overflow, Ok(44), Ok(51), Ok(15)]);
-        assert_eq!(estimates(&mut sketch), [4294967294, 51, 51, 15]);
+        assert_eq!(estimates(&sketch), [4294967294, 51, 51, 15]);
         assert_eq!(sketch.count(), 2 * (2147483647 + 22) + 22);
 
         // `test_smallset`: two items in a sketch of two by two counters.
         let mut sketch = CountMinSketch::new(2, 2, 4).unwrap();
         assert_eq!(sketch.incr_by(b"foo", 10), Ok(10));
         assert_eq!(sketch.incr_by(b"bar", 42), Ok(42));
+        assert_eq!([sketch.query(b"foo"), sketch.query(b"bar")], [10, 42]);
         assert_eq!(sketch.incr_by(b"foo", 0), Ok(10));
         assert_eq!(sketch.incr_by(b"bar", 0), Ok(42));
         assert_eq!(sketch.count(), 52);
+
+        // `test_incrby_query`: in a wide sketch nothing is shared, and an
+        // item that was not counted reads zero.
+        let mut sketch = CountMinSketch::new(1000, 5, 4).unwrap();
+        assert_eq!(sketch.incr_by(b"bar", 5), Ok(5));
+        assert_eq!(sketch.incr_by(b"baz", 42), Ok(42));
+        let asked = [&b"foo"[..], b"bar", b"baz"].map(|item| sketch.query(item));
+        assert_eq!(asked, [0, 5, 42]);
+    }
+
+    #[test]
+    fn the_estimate_is_the_smallest_counter_of_an_item() {
+        // With ten columns `a` has the columns 4, 4 and 1 of the three rows
+        // and `i` has 4, 0 and 2: they share a counter in the first row only.
+        let mut sketch = CountMinSketch::new(10, 3, 4).unwrap();
+        assert_eq!(sketch.incr_by(b"a", 3), Ok(3));
+        assert_eq!(sketch.incr_by(b"i", 4), Ok(4));
+        let mut expected = vec![0; 30];
+        expected[4] = 7;
+        (expected[10 + 4], expected[20 + 1]) = (3, 3);
+        (expected[10], expected[20 + 2]) = (4, 4);
+        assert_eq!(counters(&sketch), expected);
+        // The shared counter holds too much for either; a counter that an
+        // item has to itself gives its exact count.
+        assert_eq!(sketch.query(b"a"), 3);
+        assert_eq!(sketch.query(b"i"), 4);
+        // `h`, with the columns 0, 4 and 2, was never counted. It shares a
+        // counter with `a` and one with `i`, and its third is still empty.
+        assert_eq!(sketch.query(b"h"), 0);
+
+        // `d` has the columns 0, 8 and 2, which fills that counter, and now
+        // `h` reads the smallest of three counts that are not its own.
+        assert_eq!(sketch.incr_by(b"d", 5), Ok(5));
+        assert_eq!(sketch.query(b"h"), 3);
+        assert_eq!(sketch.query(b"i"), 4);
+        // `o` has every column of `d`: the sketch cannot tell the two apart.
+        assert_eq!(sketch.query(b"o"), 5);
+        assert_eq!(sketch.query(b"d"), 5);
+
+        // Taking `a` out again empties the counter `h` shared with it.
+        assert_eq!(sketch.incr_by(b"a", -3), Ok(0));
+        assert_eq!(sketch.query(b"a"), 0);
+        assert_eq!(sketch.query(b"h"), 0);
+        assert_eq!(sketch.query(b"i"), 4);
+        assert_eq!(sketch.count(), 9);
+    }
+
+    #[test]
+    fn a_single_row_or_column_is_read_like_any_other() {
+        // One column: every item has the same counters, which hold the total.
+        let mut sketch = CountMinSketch::new(1, 3, 2).unwrap();
+        assert_eq!(sketch.query(b"a"), 0);
+        assert_eq!(sketch.incr_by(b"a", 5), Ok(5));
+        assert_eq!(sketch.incr_by(b"b", 7), Ok(12));
+        for item in [&b"a"[..], b"b", b"never counted", b""] {
+            assert_eq!(sketch.query(item), 12, "{item:?}");
+        }
+        // One row: the estimate is the one counter the item has.
+        let mut sketch = CountMinSketch::new(1000, 1, 8).unwrap();
+        assert_eq!(sketch.incr_by(b"a", 5), Ok(5));
+        assert_eq!(sketch.incr_by(b"b", 7), Ok(7));
+        assert_eq!([sketch.query(b"a"), sketch.query(b"b")], [5, 7]);
+        assert_eq!(sketch.query(b"never counted"), 0);
+    }
+
+    #[test]
+    fn a_query_reads_what_an_increment_of_zero_replies() {
+        // The estimate both give is the smallest of the item's counters,
+        // whatever their width and however the counts got there.
+        for cell_size in [1, 2, 4, 8] {
+            let mut sketch = CountMinSketch::new(7, 4, cell_size).unwrap();
+            let items: Vec<String> = (0..40).map(|item| format!("item{item}")).collect();
+            let mut refused = 0;
+            for (step, item) in (0..2_000_i64).zip(items.iter().cycle()) {
+                let value = step * 37 % 23 - 6;
+                refused += u32::from(sketch.incr_by(item.as_bytes(), value).is_err());
+            }
+            // Some of the decrements found less than they asked for.
+            assert!(refused > 0 && refused < 1_000, "{cell_size}: {refused}");
+
+            let counts = counters(&sketch);
+            let mut estimates = std::collections::BTreeSet::new();
+            for item in items.iter().map(String::as_bytes) {
+                let estimate = sketch.query(item);
+                let smallest = (0..4).map(|row| counts[sketch.cell_of(item, row)]).min();
+                assert_eq!(Some(estimate), smallest, "{cell_size}");
+                assert_eq!(sketch.clone().incr_by(item, 0), Ok(estimate), "{cell_size}");
+                estimates.insert(estimate);
+            }
+            // Forty items in seven columns share counters, and still read
+            // more than a few different counts.
+            assert!(estimates.len() > 3, "{cell_size}: {estimates:?}");
+        }
     }
 
     #[test]
@@ -797,6 +903,7 @@ mod tests {
             }
             assert_eq!(sketch, full);
             assert_eq!(sketch.count(), maximum);
+            assert_eq!(sketch.query(b"a"), maximum);
             assert_eq!(sketch.incr_by(b"a", 0), Ok(maximum));
             // All of it can be taken out again.
             assert_eq!(sketch.incr_by(b"a", -1), Ok(maximum - 1));
@@ -808,6 +915,7 @@ mod tests {
             assert_eq!(sketch.incr_by(b"a", maximum as i64 - 1), Ok(maximum - 1));
             assert_eq!(sketch.incr_by(b"a", 1), Ok(maximum));
             assert_eq!(sketch.incr_by(b"a", 1), Err(IncrementError::Overflow));
+            assert_eq!(sketch.query(b"a"), maximum);
         }
         // More than a counter can ever hold is refused outright.
         let mut sketch = CountMinSketch::new(20, 5, 1).unwrap();

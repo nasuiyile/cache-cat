@@ -25,6 +25,7 @@ use crate::protocol::cf::cf_reserve::CfReserveCommand;
 use crate::protocol::cms::cms_incrby::CmsIncrByCommand;
 use crate::protocol::cms::cms_initbydim::CmsInitByDimCommand;
 use crate::protocol::cms::cms_initbyprob::CmsInitByProbCommand;
+use crate::protocol::cms::cms_query::CmsQueryCommand;
 use crate::protocol::connection::auth::AuthCommand;
 use crate::protocol::connection::client::core::ClientCommand;
 use crate::protocol::connection::echo::EchoCommand;
@@ -534,6 +535,7 @@ impl CommandFactory {
         factory.register("CMS.INITBYDIM", CmsInitByDimCommand);
         factory.register("CMS.INITBYPROB", CmsInitByProbCommand);
         factory.register("CMS.INCRBY", CmsIncrByCommand);
+        factory.register("CMS.QUERY", CmsQueryCommand);
         // Stream
         factory.register("XADD", XAddCommand);
         factory.register("XREAD", XReadCommand);

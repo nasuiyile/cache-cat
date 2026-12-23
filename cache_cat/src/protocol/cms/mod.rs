@@ -3,7 +3,7 @@
 //! prefix.
 
 use crate::error::ProtocolError;
-use crate::mocha::{ExpirePolicy, MochaOperation};
+use crate::mocha::{EntrySnapshot, ExpirePolicy, MochaOperation};
 use crate::protocol::option_eq;
 use crate::raft::types::core::mocha::core::MyValue;
 use crate::raft::types::core::response_value::Value;
@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub mod cms_incrby;
 pub mod cms_initbydim;
 pub mod cms_initbyprob;
+pub mod cms_query;
 
 /// The reply of a command that creates a sketch when the key holds a value.
 /// RedisBloom only asks whether the key is empty, so a value of another type
@@ -27,6 +28,18 @@ const KEY_EXISTS: &str = "CMS: key already exists";
 /// The reply of every command that needs a sketch when the key is missing. A
 /// key of another type is WRONGTYPE instead.
 const KEY_NOT_FOUND: &str = "CMS: key does not exist";
+
+/// `GetCMSKey` for the commands that read: the sketch stored at the key, or
+/// the reply for a key that is missing or holds another type.
+fn existing_sketch(
+    entry: Option<&EntrySnapshot<MyValue>>,
+) -> Result<&Arc<RwLock<CountMinSketch>>, ProtocolError> {
+    match entry.map(|entry| &entry.value.data) {
+        Some(ValueObject::CountMin(sketch)) => Ok(sketch),
+        Some(_) => Err(ProtocolError::WrongType),
+        None => Err(ProtocolError::response(KEY_NOT_FOUND)),
+    }
+}
 
 /// What is wrong with the arguments of a command that creates a sketch.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

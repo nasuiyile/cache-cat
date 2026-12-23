@@ -18,6 +18,7 @@ use bytes::Bytes;
 use parking_lot::RwLock;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const WRONG_TYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 const KEY_EXISTS: &str = "-CMS: key already exists\r\n";
@@ -37,6 +38,7 @@ const CANNOT_PARSE: &str = "-CMS: Cannot parse number\r\n";
 const INVALID_INCREMENT: &str = "-CMS: invalid increment\r\n";
 const OVERFLOW: &str = "-CMS: INCRBY overflow\r\n";
 const UNDERFLOW: &str = "-CMS: INCRBY underflow\r\n";
+const QUERY_ARITY: &str = "-ERR wrong number of arguments for 'cms.query' command\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -85,6 +87,29 @@ fn run(cache: &MyCache, args: &[&str]) -> Value {
 
 fn text(reply: Value) -> String {
     String::from_utf8(reply.encode()).unwrap()
+}
+
+/// The reply to a read on the lease-read path at `clock`.
+fn read_at(cache: &MyCache, args: &[&str], clock: u64) -> String {
+    let Operation::Read(read) = command(args) else {
+        panic!("{args:?} is not a read");
+    };
+    text(read_request(cache, read, 0, clock))
+}
+
+/// CMS.QUERY of `items` in `key` on the lease-read path, as numbers.
+fn estimates(cache: &MyCache, key: &str, items: &[&str]) -> Vec<i64> {
+    let reply = run(cache, &[&["CMS.QUERY", key][..], items].concat());
+    let Value::Array(Some(replies)) = reply else {
+        panic!("not a CMS.QUERY reply: {reply:?}");
+    };
+    replies
+        .into_iter()
+        .map(|estimate| match estimate {
+            Value::Integer(estimate) => estimate,
+            other => panic!("not an estimate: {other:?}"),
+        })
+        .collect()
 }
 
 fn exec(commands: &[&[&str]]) -> Operation {
@@ -1809,4 +1834,454 @@ async fn cms_incrby_snapshot_cas_replays_every_scan_cut() {
         let actual = keys.map(|key| sketch(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
+}
+
+#[test]
+fn cms_query_replies_the_estimate_of_each_item_in_argument_order() {
+    let cache = MyCache::new(2).unwrap();
+    // `test_incrby_query` of RedisBloom's own tests.
+    let create = ["CMS.INITBYDIM", "cms", "1000", "5"];
+    assert_eq!(text(run(&cache, &create)), "+OK\r\n");
+    let count = ["CMS.INCRBY", "cms", "bar", "5", "baz", "42"];
+    assert_eq!(text(run(&cache, &count)), "*2\r\n:5\r\n:42\r\n");
+    // One item is an array of one.
+    assert_eq!(
+        text(run(&cache, &["CMS.QUERY", "cms", "foo"])),
+        "*1\r\n:0\r\n"
+    );
+    let reply = run(&cache, &["CMS.QUERY", "cms", "foo", "bar", "baz"]);
+    assert_eq!(reply.encode_proto(2), b"*3\r\n:0\r\n:5\r\n:42\r\n");
+    assert_eq!(reply.encode_proto(3), b"*3\r\n:0\r\n:5\r\n:42\r\n");
+    // An item asked for again is answered again, and any bytes are an item.
+    let again = ["cms.query", "cms", "baz", "bar", "baz", "", "cms", "baz"];
+    assert_eq!(estimates(&cache, "cms", &again[2..]), [42, 5, 42, 0, 0, 42]);
+    assert_eq!(
+        text(run(&cache, &again)),
+        "*6\r\n:42\r\n:5\r\n:42\r\n:0\r\n:0\r\n:42\r\n"
+    );
+
+    // `test_overflow`: `b` and `c` share their counter in both rows of this
+    // narrow sketch. Counting `b` replied 10 while `c` was still to come;
+    // asked afterwards, both read the 17 the two have together.
+    let large = "2147483647";
+    assert_eq!(
+        text(run(&cache, &["CMS.INITBYDIM", "narrow", "5", "2"])),
+        "+OK\r\n"
+    );
+    let round = [
+        "CMS.INCRBY",
+        "narrow",
+        "a",
+        large,
+        "b",
+        "10",
+        "c",
+        "7",
+        "d",
+        "5",
+    ];
+    let asked = ["a", "b", "c", "d"];
+    assert_eq!(
+        text(run(&cache, &round)),
+        "*4\r\n:2147483647\r\n:10\r\n:17\r\n:5\r\n"
+    );
+    assert_eq!(estimates(&cache, "narrow", &asked), [2147483647, 17, 17, 5]);
+    assert_eq!(
+        text(run(&cache, &round)),
+        "*4\r\n:4294967294\r\n:27\r\n:34\r\n:10\r\n"
+    );
+    assert_eq!(
+        estimates(&cache, "narrow", &asked),
+        [4294967294, 34, 34, 10]
+    );
+    // The third round has no room for `a`, which stays as it was.
+    assert_eq!(
+        text(run(&cache, &round)),
+        format!("*4\r\n{OVERFLOW}:44\r\n:51\r\n:15\r\n")
+    );
+    assert_eq!(
+        estimates(&cache, "narrow", &asked),
+        [4294967294, 51, 51, 15]
+    );
+
+    // `test_smallset`.
+    assert_eq!(
+        text(run(&cache, &["CMS.INITBYDIM", "small", "2", "2"])),
+        "+OK\r\n"
+    );
+    let count = ["CMS.INCRBY", "small", "foo", "10", "bar", "42"];
+    assert_eq!(text(run(&cache, &count)), "*2\r\n:10\r\n:42\r\n");
+    assert_eq!(estimates(&cache, "small", &["foo", "bar"]), [10, 42]);
+
+    // A decrement is read back like an increment.
+    let down = ["CMS.INCRBY", "cms", "baz", "-40", "bar", "-5"];
+    assert_eq!(text(run(&cache, &down)), "*2\r\n:2\r\n:0\r\n");
+    assert_eq!(estimates(&cache, "cms", &["foo", "bar", "baz"]), [0, 0, 2]);
+}
+
+#[test]
+fn cms_query_reads_the_largest_count_of_every_counter_width() {
+    let cache = MyCache::new(2).unwrap();
+    for (cell_size, maximum) in [
+        ("1", "255"),
+        ("2", "65535"),
+        ("4", "4294967295"),
+        ("8", "9223372036854775807"),
+    ] {
+        // One counter, which every item has.
+        let create = ["CMS.INITBYDIM", cell_size, "1", "1", "CELL_SIZE", cell_size];
+        assert_eq!(text(run(&cache, &create)), "+OK\r\n");
+        let one = format!("*1\r\n:{maximum}\r\n");
+        assert_eq!(
+            text(run(&cache, &["CMS.INCRBY", cell_size, "a", maximum])),
+            one
+        );
+        assert_eq!(text(run(&cache, &["CMS.QUERY", cell_size, "a"])), one);
+        // A refused increment leaves what is read as it was.
+        let more = ["CMS.INCRBY", cell_size, "a", "1"];
+        assert_eq!(text(run(&cache, &more)), format!("*1\r\n{OVERFLOW}"));
+        assert_eq!(
+            text(run(&cache, &["CMS.QUERY", cell_size, "a", "b"])),
+            format!("*2\r\n:{maximum}\r\n:{maximum}\r\n")
+        );
+    }
+}
+
+#[test]
+fn cms_query_needs_a_sketch_and_at_least_one_item() {
+    let cache = MyCache::new(2).unwrap();
+    for (create, reply) in [
+        (&["SET", "text", "value"][..], "+OK\r\n"),
+        (&["RPUSH", "list", "a", "1"], ":2\r\n"),
+        (&["CF.RESERVE", "cuckoo", "100"], "+OK\r\n"),
+        (&["TDIGEST.CREATE", "digest"], "+OK\r\n"),
+        (&["CMS.INITBYDIM", "s", "100", "3"], "+OK\r\n"),
+    ] {
+        assert_eq!(text(run(&cache, create)), reply, "{create:?}");
+    }
+
+    // The number of arguments comes first, whatever the key holds.
+    assert_eq!(text(run(&cache, &["CMS.QUERY"])), QUERY_ARITY);
+    for key in ["missing", "text", "s"] {
+        assert_eq!(text(run(&cache, &["CMS.QUERY", key])), QUERY_ARITY, "{key}");
+    }
+    // A missing key is an error, not a sketch that has counted nothing.
+    for items in [&["a"][..], &["a", "b", "a"]] {
+        let args = [&["CMS.QUERY", "missing"][..], items].concat();
+        assert_eq!(text(run(&cache, &args)), KEY_NOT_FOUND);
+        for key in ["text", "list", "cuckoo", "digest"] {
+            let args = [&["CMS.QUERY", key][..], items].concat();
+            assert_eq!(text(run(&cache, &args)), WRONG_TYPE, "{key}");
+        }
+    }
+    // Asking created nothing and changed no other value.
+    assert_eq!(sketch(&cache, "missing"), None);
+    assert_eq!(text(run(&cache, &["EXISTS", "missing"])), ":0\r\n");
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+    assert_eq!(
+        text(run(&cache, &["LRANGE", "list", "0", "-1"])),
+        "*2\r\n$1\r\na\r\n$1\r\n1\r\n"
+    );
+
+    // A sketch that has counted nothing reads zero for everything.
+    assert_eq!(estimates(&cache, "s", &["a", "", "s"]), [0, 0, 0]);
+
+    // A sketch that has expired is a missing key, by the clock of the read.
+    assert_eq!(
+        text(run(&cache, &["CMS.INCRBY", "s", "a", "3"])),
+        "*1\r\n:3\r\n"
+    );
+    assert_eq!(text(run(&cache, &["PEXPIRE", "s", "100000"])), ":1\r\n");
+    let expiry = sketch(&cache, "s").unwrap().0.unwrap();
+    let args = ["CMS.QUERY", "s", "a", "b"];
+    assert_eq!(read_at(&cache, &args, expiry - 1), "*2\r\n:3\r\n:0\r\n");
+    assert_eq!(read_at(&cache, &args, expiry), KEY_NOT_FOUND);
+}
+
+#[test]
+fn cms_query_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    let create = command(&["CMS.INITBYDIM", "s", "8", "3", "CELL_SIZE", "2"]);
+    assert_eq!(text(apply(&cache, create, 1, None)), "+OK\r\n");
+    let count = command(&["CMS.INCRBY", "s", "a", "3", "b", "4", "c", "5"]);
+    assert_eq!(
+        text(apply(&cache, count, 2, None)),
+        "*3\r\n:3\r\n:4\r\n:5\r\n"
+    );
+    let expire = command(&["PEXPIRE", "s", "5000"]);
+    assert_eq!(text(apply(&cache, expire, 3, None)), ":1\r\n");
+    let stored = sketch(&cache, "s");
+    let (before, version) = held(&cache, "s");
+
+    // On the lease-read path, for items that were counted and items that
+    // were not.
+    let asked = ["a", "b", "c", "never", "", "a"];
+    let seen = estimates(&cache, "s", &asked);
+    assert_eq!(seen[..3], [3, 4, 5]);
+    assert_eq!(seen[5], 3);
+    // In the log, and there in the snapshot `Start` phase as well, where a
+    // write would get a copy, a version and a record.
+    let args = [&["CMS.QUERY", "s"][..], &asked].concat();
+    let expected: String = seen
+        .iter()
+        .map(|estimate| format!(":{estimate}\r\n"))
+        .collect();
+    let expected = format!("*6\r\n{expected}");
+    let mut queue = Vec::new();
+    let mut revision = 9;
+    let reply = apply(&cache, command(&args), 4, Some((&mut queue, &mut revision)));
+    assert_eq!(text(reply), expected);
+    let transaction = exec(&[&args, &["CMS.QUERY", "none", "a"], &args]);
+    let reply = apply(&cache, transaction, 5, Some((&mut queue, &mut revision)));
+    assert_eq!(
+        text(reply),
+        format!("*3\r\n{expected}{KEY_NOT_FOUND}{expected}")
+    );
+    assert_eq!((queue.len(), revision), (0, 9));
+
+    // The same sketch object with the same counters, version and TTL.
+    let (after, kept) = held(&cache, "s");
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(kept, version);
+    assert_eq!(sketch(&cache, "s"), stored);
+    assert_eq!(stored.unwrap().0, Some(5003));
+}
+
+/// Counts an item until the sketch reads three for it, and tells what the
+/// sketch read before and after.
+const COUNT_UP_TO_THREE: &str = "local seen = redis.call('CMS.QUERY', KEYS[1], ARGV[1])[1] \
+                                 if seen < 3 then \
+                                   redis.call('CMS.INCRBY', KEYS[1], ARGV[1], 1) \
+                                 end \
+                                 return {seen, redis.call('CMS.QUERY', KEYS[1], ARGV[1])[1]}";
+
+#[test]
+fn cms_query_inside_exec_and_lua_sees_the_writes_before_it() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["CMS.QUERY", "s", "a"],
+        &["CMS.INITBYDIM", "s", "50", "4", "CELL_SIZE", "1"],
+        &["CMS.QUERY", "s", "a", "b"],
+        &["CMS.INCRBY", "s", "a", "3", "b", "4"],
+        &["CMS.QUERY", "s", "a", "b", "c"],
+        &["CMS.INCRBY", "s", "a", "-1", "b", "252"],
+        &["CMS.QUERY", "s", "b", "a"],
+        &["CMS.QUERY", "text", "a"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    let expected = format!(
+        "*8\r\n{KEY_NOT_FOUND}+OK\r\n*2\r\n:0\r\n:0\r\n*2\r\n:3\r\n:4\r\n*3\r\n:3\r\n:4\r\n:0\r\n\
+         *2\r\n:2\r\n{OVERFLOW}*2\r\n:4\r\n:2\r\n{WRONG_TYPE}"
+    );
+    assert_eq!(String::from_utf8(reply.encode_proto(2)).unwrap(), expected);
+    assert_eq!(String::from_utf8(reply.encode_proto(3)).unwrap(), expected);
+    let mut pairs = vec![("a", 3), ("b", 4), ("a", -1)];
+    assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
+
+    // A script gets the estimates as a table of numbers, in the order asked.
+    let script = eval(
+        "return redis.call('CMS.QUERY', KEYS[1], 'b', 'never', 'a', 'b')",
+        &["s"],
+        &[],
+    );
+    assert_eq!(
+        text(apply(&cache, script, 20, None)),
+        "*4\r\n:4\r\n:0\r\n:2\r\n:4\r\n"
+    );
+    // It can compute with them: an item is any argument, a number included.
+    let script = eval(
+        "redis.call('CMS.INCRBY', KEYS[1], 7, 5) \
+         local seen = redis.call('CMS.QUERY', KEYS[1], 'a', 'b', 7) \
+         return seen[1] + seen[2] * 10 + seen[3] * 100",
+        &["s"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, script, 21, None)), ":542\r\n");
+    pairs.push(("7", 5));
+
+    // What a script writes can depend on what it has just read.
+    for (clock, reply) in [
+        (30, "*2\r\n:0\r\n:1\r\n"),
+        (31, "*2\r\n:1\r\n:2\r\n"),
+        (32, "*2\r\n:2\r\n:3\r\n"),
+        (33, "*2\r\n:3\r\n:3\r\n"),
+        (34, "*2\r\n:3\r\n:3\r\n"),
+    ] {
+        let script = eval(COUNT_UP_TO_THREE, &["s"], &["x"]);
+        assert_eq!(text(apply(&cache, script, clock, None)), reply);
+    }
+    pairs.push(("x", 3));
+    assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
+
+    // An error of the command is one the script can catch.
+    for (clock, script, key, reply) in [
+        (
+            40,
+            "return redis.pcall('CMS.QUERY', KEYS[1], 'a')",
+            "none",
+            KEY_NOT_FOUND,
+        ),
+        (
+            41,
+            "return redis.pcall('CMS.QUERY', KEYS[1], 'a')",
+            "text",
+            WRONG_TYPE,
+        ),
+        (
+            42,
+            "return redis.pcall('CMS.QUERY', KEYS[1])",
+            "s",
+            QUERY_ARITY,
+        ),
+    ] {
+        let failing = eval(script, &[key], &[]);
+        assert_eq!(text(apply(&cache, failing, clock, None)), reply, "{script}");
+    }
+    assert_eq!(sketch(&cache, "none"), None);
+    assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
+}
+
+/// Counts two items by amounts computed from what the sketch reads for them
+/// and for an item that is never counted, and keeps what it read in a
+/// string: writes that depend on every estimate.
+const COUNT_FROM_ESTIMATES: &str = "local seen = redis.call('CMS.QUERY', KEYS[1], ARGV[1], ARGV[2], 'never') \
+     redis.call('CMS.INCRBY', KEYS[1], ARGV[1], seen[2] % 5 + 1, ARGV[2], seen[3] % 3) \
+     redis.call('SET', KEYS[2], ARGV[3] .. ':' .. seen[1] .. ':' .. seen[2] .. ':' .. seen[3]) \
+     return seen";
+
+#[tokio::test]
+async fn cms_query_in_the_log_agrees_on_replicas_whether_or_not_they_are_snapshotting() {
+    // The sketch is narrow, so an estimate is rarely the count of its item
+    // alone, and what the script adds follows from the estimates: a replica
+    // that read any of them differently would hold different counters from
+    // then on. `plain` counts in place and serves lease reads, `snapshotting`
+    // is in the snapshot `Start` phase and publishes a copy for every write,
+    // and a third is restored from that snapshot.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let create = command(&["CMS.INITBYDIM", "s", "6", "2", "CELL_SIZE", "2"]);
+    let count = command(&["CMS.INCRBY", "s", "item0", "2", "item3", "1"]);
+    for cache in [&plain, &snapshotting] {
+        assert_eq!(text(apply(cache, create.clone(), 1, None)), "+OK\r\n");
+        assert_eq!(
+            text(apply(cache, count.clone(), 2, None)),
+            "*2\r\n:2\r\n:1\r\n"
+        );
+    }
+    let scan = dump(&snapshotting).await;
+
+    let items: Vec<String> = (0..11).map(|item| format!("item{item}")).collect();
+    let asked: Vec<&str> = items.iter().map(String::as_str).chain(["never"]).collect();
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let mut clock = 2;
+    let mut answers = std::collections::HashSet::new();
+    for round in 0..300_usize {
+        let (first, second) = (&items[round % 7], &items[round * 3 % 11]);
+        let operations = [
+            command(&["CMS.INCRBY", "s", first, "1"]),
+            eval(
+                COUNT_FROM_ESTIMATES,
+                &["s", "seen"],
+                &[first, second, &round.to_string()],
+            ),
+        ];
+        for operation in operations {
+            clock += 1;
+            let expected = text(apply(&plain, operation.clone(), clock, None));
+            assert!(!expected.starts_with('-'), "{expected}");
+            let reply = apply(
+                &snapshotting,
+                operation,
+                clock,
+                Some((&mut queue, &mut revision)),
+            );
+            assert_eq!(text(reply), expected, "round {round}");
+            answers.insert(expected);
+        }
+        assert_eq!(
+            estimates(&plain, "s", &asked),
+            estimates(&snapshotting, "s", &asked),
+            "round {round}"
+        );
+    }
+    // The estimates kept changing. The queries are not recorded for the
+    // snapshot; the writes are: the increment of each round, and the
+    // increments and the string of each script.
+    assert!(answers.len() > 400, "{}", answers.len());
+    assert_eq!(queue.len(), 900);
+
+    let restored = restore(&scan, &queue, clock).await;
+    let expected = sketch(&plain, "s").unwrap();
+    let read = estimates(&plain, "s", &asked);
+    // The item that was never counted reads what the others left.
+    assert!(read[11] > 100, "{read:?}");
+    let seen = text(run(&plain, &["GET", "seen"]));
+    assert!(seen.contains("\r\n299:"), "{seen}");
+    for (replica, cache) in [("snapshotting", &snapshotting), ("restored", &restored)] {
+        assert_eq!(sketch(cache, "s").unwrap(), expected, "{replica}");
+        assert_eq!(estimates(cache, "s", &asked), read, "{replica}");
+        assert_eq!(text(run(cache, &["GET", "seen"])), seen, "{replica}");
+    }
+}
+
+#[test]
+fn cms_query_never_observes_a_command_half_counted() {
+    // Every counting command changes the three items by the same amount, so
+    // whenever no command is halfway they have the same count. A lease read
+    // runs beside the apply thread and must see the sketch before a command
+    // or after it: three equal estimates.
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(
+        text(run(&cache, &["CMS.INITBYDIM", "s", "1000", "5"])),
+        "+OK\r\n"
+    );
+    let count = |value: &str| command(&["CMS.INCRBY", "s", "a", value, "b", value, "c", value]);
+    // No two of the items share all their counters.
+    assert_eq!(
+        text(apply(&cache, count("2"), 1, None)),
+        "*3\r\n:2\r\n:2\r\n:2\r\n"
+    );
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    let seen = estimates(&cache, "s", &["a", "b", "c", "a"]);
+                    assert!(seen.iter().all(|estimate| *estimate == seen[0]), "{seen:?}");
+                    assert!((1..=3_001).contains(&seen[0]), "{seen:?}");
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // Two up and one down, so a count also moves back. The second half
+        // runs in the snapshot `Start` phase, where a write changes a copy
+        // and then publishes it.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        for step in 2..=6_000_u32 {
+            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let (value, estimate) = match step % 2 {
+                0 => ("-1", step / 2),
+                _ => ("2", step / 2 + 2),
+            };
+            let reply = apply(&cache, count(value), u64::from(step), snapshot);
+            let expected = format!("*3\r\n:{estimate}\r\n:{estimate}\r\n:{estimate}\r\n");
+            assert_eq!(text(reply), expected, "{step}");
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    assert_eq!(estimates(&cache, "s", &["a", "b", "c"]), [3_000; 3]);
+    let pairs = [("a", 3_000), ("b", 3_000), ("c", 3_000)];
+    assert_eq!(
+        sketch(&cache, "s"),
+        Some((None, counted(1000, 5, 4, &pairs)))
+    );
 }

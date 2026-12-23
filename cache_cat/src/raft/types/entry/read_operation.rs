@@ -9,6 +9,7 @@ use crate::protocol::bitmap::getbit::GetBitParams;
 use crate::protocol::cf::cf_count::CfCountParams;
 use crate::protocol::cf::cf_exists::CfExistsParams;
 use crate::protocol::cf::cf_info::CfInfoParams;
+use crate::protocol::cms::cms_query::CmsQueryParams;
 use crate::protocol::connection::echo::EchoParams;
 use crate::protocol::connection::ping::PingParam;
 use crate::protocol::geo::geodist::GeoDistParams;
@@ -146,4 +147,5 @@ pub enum ReadOperation {
     TDigestMax(TDigestMaxParams),
     TDigestCdf(TDigestCdfParams),
     TDigestInfo(TDigestInfoParams),
+    CmsQuery(CmsQueryParams),
 }
