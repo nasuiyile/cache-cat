@@ -83,6 +83,23 @@ pub enum IncrementError {
     Underflow,
 }
 
+/// Why sketches cannot be merged into another: what `parseMergeArgs` asks of
+/// each of them, and then `CMS_Merge` of their counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeError {
+    /// A sketch to merge from has another width or depth.
+    Dimensions,
+    /// A sketch to merge from has counters of another width.
+    CellSize,
+    /// A weighted sum does not fit a counter or the total count, or the
+    /// signed 64-bit integer it is added up in.
+    Overflow,
+}
+
+/// A sketch that a merge reads and the weight its counts are multiplied by.
+/// `None` is the sketch that is merged into, as it was before the merge.
+pub type Weighted<'a> = (Option<&'a CountMinSketch>, i64);
+
 /// The largest total count of a sketch. RedisBloom replies it as a signed
 /// 64-bit integer.
 const COUNT_MAX: u64 = i64::MAX as u64;
@@ -105,6 +122,13 @@ fn moved(count: u64, amount: u64, down: bool, max: u64) -> Option<u64> {
     } else {
         count.checked_add(amount).filter(|count| *count <= max)
     }
+}
+
+/// A counter of `N` bytes as a number.
+fn counter<const N: usize>(bytes: &[u8; N]) -> u64 {
+    let mut wide = [0; 8];
+    wide[..N].copy_from_slice(bytes);
+    u64::from_le_bytes(wide)
 }
 
 /// `MurmurHash2`: Austin Appleby's 32-bit hash, which he placed in the public
@@ -260,6 +284,108 @@ impl CountMinSketch {
         (0..self.depth).fold(u64::MAX, |estimate, row| {
             estimate.min(self.cell(self.cell_of(item, row)))
         })
+    }
+
+    /// What `parseMergeArgs` asks of a sketch before it is merged into this
+    /// one: the same width and depth, and then counters of the same width.
+    pub fn can_merge(&self, source: &Self) -> Result<(), MergeError> {
+        if (source.width, source.depth) != (self.width, self.depth) {
+            return Err(MergeError::Dimensions);
+        }
+        if source.cell_size != self.cell_size {
+            return Err(MergeError::CellSize);
+        }
+        Ok(())
+    }
+
+    /// `CMS_Merge`: replaces every counter by the sum of the counters at its
+    /// place in `sources`, each multiplied by the weight of its sketch, and
+    /// the total count by the same sum of their total counts. What this
+    /// sketch held is dropped, unless it is itself among the sources, where
+    /// it may stand more than once like any other sketch.
+    ///
+    /// A sum is added up in a signed 64-bit integer in the order of the
+    /// sources, as RedisBloom does it. On the way it may be negative, but a
+    /// product or a partial sum that does not fit refuses the merge, even
+    /// where a later source would bring it back. The sum itself must be a
+    /// count the counter can hold. A merge that is refused changes nothing:
+    /// every sum is checked before the first counter is written.
+    ///
+    /// That takes two passes over the counters, each reading every source,
+    /// and no memory that grows with the sketch, as in RedisBloom.
+    pub fn merge(&mut self, sources: &[Weighted<'_>]) -> Result<(), MergeError> {
+        for (source, _) in sources {
+            if let Some(source) = source {
+                self.can_merge(source)?;
+            }
+        }
+        // RedisBloom looks at the total count after the counters. Either
+        // refusal is the same to a caller, and this one costs nothing.
+        let count = self.merged_count(sources)?;
+        match self.cell_size {
+            1 => self.merge_counters::<1>(sources),
+            2 => self.merge_counters::<2>(sources),
+            4 => self.merge_counters::<4>(sources),
+            _ => self.merge_counters::<8>(sources),
+        }?;
+        self.count = count;
+        Ok(())
+    }
+
+    /// The total count a merge leaves.
+    fn merged_count(&self, sources: &[Weighted<'_>]) -> Result<u64, MergeError> {
+        let mut count = 0_i64;
+        for (source, weight) in sources {
+            let source = source.unwrap_or(self);
+            // The product of an unsigned count and a signed weight has to
+            // fit a signed 64-bit integer (`__builtin_mul_overflow`).
+            let weighted = i128::from(source.count) * i128::from(*weight);
+            count = i64::try_from(weighted)
+                .ok()
+                .and_then(|weighted| count.checked_add(weighted))
+                .ok_or(MergeError::Overflow)?;
+        }
+        u64::try_from(count).map_err(|_| MergeError::Overflow)
+    }
+
+    /// The counters of a merge, for counters of `N` bytes: `checkOverflow`
+    /// over all of them, and only then the loop of `CMS_Merge` that writes.
+    ///
+    /// The sources have the layout of this sketch.
+    fn merge_counters<const N: usize>(
+        &mut self,
+        sources: &[Weighted<'_>],
+    ) -> Result<(), MergeError> {
+        let largest = cell_max(self.cell_size) as i64;
+        let sources: Vec<(Option<&[[u8; N]]>, i64)> = sources
+            .iter()
+            .map(|(source, weight)| (source.map(|source| source.cells.as_chunks().0), *weight))
+            .collect();
+        // The count a source has at `cell`, where this sketch has `own`.
+        let count = |counters: &Option<&[[u8; N]]>, cell: usize, own: i64| match counters {
+            Some(counters) => counter(&counters[cell]) as i64,
+            None => own,
+        };
+
+        for (cell, own) in self.cells.as_chunks::<N>().0.iter().enumerate() {
+            let own = counter(own) as i64;
+            let sum = sources.iter().try_fold(0_i64, |sum, (counters, weight)| {
+                sum.checked_add(count(counters, cell, own).checked_mul(*weight)?)
+            });
+            if !sum.is_some_and(|sum| (0..=largest).contains(&sum)) {
+                return Err(MergeError::Overflow);
+            }
+        }
+
+        for (cell, own) in self.cells.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+            // Read before it is written: the sketch may be its own source.
+            let before = counter(own) as i64;
+            let sum = sources.iter().fold(0_i64, |sum, (counters, weight)| {
+                sum.wrapping_add(count(counters, cell, before).wrapping_mul(*weight))
+            });
+            own.copy_from_slice(&sum.to_le_bytes()[..N]);
+        }
+        Ok(())
     }
 
     /// Where the counter of `item` in `row` is, counting the counters row
@@ -1054,5 +1180,311 @@ mod tests {
             format!("{sketch:?}"),
             "CountMinSketch { width: 2000, depth: 7, cell_size: 4, count: 0, .. }"
         );
+    }
+
+    /// The sketch that counting these items in an empty one leaves.
+    fn counted(width: u64, depth: u64, cell_size: u8, items: &[(&str, i64)]) -> CountMinSketch {
+        let mut sketch = CountMinSketch::new(width, depth, cell_size).unwrap();
+        for (item, value) in items {
+            sketch.incr_by(item.as_bytes(), *value).unwrap();
+        }
+        sketch
+    }
+
+    /// A sketch with these counters, row after row, and this total count.
+    fn holding(
+        width: u64,
+        depth: u64,
+        cell_size: u8,
+        counts: &[u64],
+        count: u64,
+    ) -> CountMinSketch {
+        let mut sketch = CountMinSketch::new(width, depth, cell_size).unwrap();
+        assert_eq!(counts.len() as u64, width * depth);
+        for (cell, value) in counts.iter().enumerate() {
+            sketch.set_cell(cell, *value);
+        }
+        sketch.count = count;
+        sketch
+    }
+
+    #[test]
+    fn a_merge_leaves_the_weighted_sum_of_its_sources() {
+        // `test_merge_cell_size` of RedisBloom's own tests.
+        let a = counted(20, 5, 2, &[("x", 10)]);
+        let b = counted(20, 5, 2, &[("x", 7)]);
+        let mut merged = CountMinSketch::new(20, 5, 2).unwrap();
+        assert_eq!(merged.merge(&[(Some(&a), 1), (Some(&b), 1)]), Ok(()));
+        assert_eq!((merged.query(b"x"), merged.count()), (17, 17));
+        assert_eq!(merged, counted(20, 5, 2, &[("x", 17)]));
+        assert_eq!(merged.merge(&[(Some(&a), 1000), (Some(&b), 1)]), Ok(()));
+        assert_eq!((merged.query(b"x"), merged.count()), (10_007, 10_007));
+        // Ten thousand times ten is more than two bytes hold.
+        let before = merged.clone();
+        let refused = Err(MergeError::Overflow);
+        assert_eq!(merged.merge(&[(Some(&a), 10_000), (Some(&b), 1)]), refused);
+        assert_eq!(merged, before);
+
+        // A merge is as good as counting every item again, as often as the
+        // weight of its sketch says.
+        let a = counted(8, 3, 4, &[("x", 10), ("y", 1), ("z", 4)]);
+        let b = counted(8, 3, 4, &[("y", 6), ("w", 2)]);
+        let mut merged = CountMinSketch::new(8, 3, 4).unwrap();
+        assert_eq!(merged.merge(&[(Some(&a), 2), (Some(&b), 3)]), Ok(()));
+        let again = [("x", 20), ("y", 2), ("z", 8), ("y", 18), ("w", 6)];
+        assert_eq!(merged, counted(8, 3, 4, &again));
+        assert_eq!(merged.count(), 2 * 15 + 3 * 8);
+        // A negative weight takes a sketch out of one that holds it.
+        let both = merged.clone();
+        assert_eq!(merged.merge(&[(Some(&both), 1), (Some(&b), -3)]), Ok(()));
+        assert_eq!(merged, counted(8, 3, 4, &[("x", 20), ("y", 2), ("z", 8)]));
+        // The sources are only read.
+        assert_eq!(a, counted(8, 3, 4, &[("x", 10), ("y", 1), ("z", 4)]));
+        assert_eq!(b, counted(8, 3, 4, &[("y", 6), ("w", 2)]));
+    }
+
+    #[test]
+    fn what_the_destination_held_is_dropped_unless_it_is_a_source() {
+        let a = counted(8, 3, 4, &[("x", 10)]);
+        let mut merged = counted(8, 3, 4, &[("old", 99), ("x", 1)]);
+        assert_eq!(merged.merge(&[(Some(&a), 1)]), Ok(()));
+        assert_eq!(merged, a);
+        // A weight of zero leaves nothing of its sketch, and no source at
+        // all leaves nothing.
+        assert_eq!(merged.merge(&[(Some(&a), 0)]), Ok(()));
+        assert_eq!(merged, CountMinSketch::new(8, 3, 4).unwrap());
+        let mut merged = a.clone();
+        assert_eq!(merged.merge(&[]), Ok(()));
+        assert_eq!(merged, CountMinSketch::new(8, 3, 4).unwrap());
+    }
+
+    #[test]
+    fn a_sketch_is_merged_into_itself_where_it_is() {
+        // The steps of RedisBloom's `test_merge_success_large`, in a smaller
+        // sketch: the destination is its own first source.
+        let names = |prefix: &str| (0..100).map(|n| format!("{prefix}{n}")).collect::<Vec<_>>();
+        let (foo, bar) = (names("foo"), names("bar"));
+        let of = |items: &[String], value| {
+            let items: Vec<(&str, i64)> = items.iter().map(|item| (item.as_str(), value)).collect();
+            counted(300, 5, 4, &items)
+        };
+        let mut merged = of(&foo, 1);
+        let same = of(&foo, 1);
+        let other = of(&bar, 1);
+        let array = merged.cells.as_ptr();
+
+        assert_eq!(merged.merge(&[(None, 1), (Some(&same), -1)]), Ok(()));
+        assert_eq!(merged, CountMinSketch::new(300, 5, 4).unwrap());
+        assert_eq!(merged.merge(&[(None, 1), (Some(&same), 2)]), Ok(()));
+        assert_eq!((merged.clone(), merged.count()), (of(&foo, 2), 200));
+        assert_eq!(merged.merge(&[(None, 1), (Some(&same), -1)]), Ok(()));
+        assert_eq!((merged.clone(), merged.count()), (of(&foo, 1), 100));
+
+        // Add the other sketch ten times, then take it out two at a time.
+        for round in 1..=10 {
+            assert_eq!(merged.merge(&[(None, 1), (Some(&other), 1)]), Ok(()));
+            assert_eq!(merged.count(), 100 + round * 100);
+        }
+        let mut expected = of(&foo, 1);
+        for item in &bar {
+            expected.incr_by(item.as_bytes(), 10).unwrap();
+        }
+        assert_eq!(merged, expected);
+        for round in 1..=5 {
+            assert_eq!(merged.merge(&[(Some(&other), -2), (None, 1)]), Ok(()));
+            assert_eq!(merged.count(), 1_100 - round * 200);
+        }
+        assert_eq!(merged, of(&foo, 1));
+        // Nothing of it is left to take out.
+        let refused = Err(MergeError::Overflow);
+        assert_eq!(merged.merge(&[(None, 1), (Some(&other), -1)]), refused);
+        assert_eq!(merged.merge(&[(Some(&other), -1), (None, 1)]), refused);
+        assert_eq!(merged, of(&foo, 1));
+
+        // It may be named more than once, and need not come first. Each time
+        // it is read as it was before the merge.
+        assert_eq!(merged.merge(&[(None, 1), (None, 1)]), Ok(()));
+        assert_eq!(merged, of(&foo, 2));
+        assert_eq!(
+            merged.merge(&[(Some(&same), 1), (None, 3), (None, -1)]),
+            Ok(())
+        );
+        assert_eq!(merged, of(&foo, 5));
+        assert_eq!(merged.merge(&[(None, 4), (None, -4)]), Ok(()));
+        assert_eq!(merged, CountMinSketch::new(300, 5, 4).unwrap());
+
+        // No merge moved the counters or touched the sources.
+        assert_eq!(merged.cells.as_ptr(), array);
+        assert_eq!((same, other), (of(&foo, 1), of(&bar, 1)));
+    }
+
+    #[test]
+    fn a_merge_whose_sum_does_not_fit_is_refused_and_changes_nothing() {
+        let refused = Err(MergeError::Overflow);
+        // `test_merge_overflow_large_cell`: four billion fits four bytes,
+        // twice that does not, and nothing may go below zero.
+        let other = counted(2, 2, 4, &[("foo", 4_000_000_000)]);
+        let mut merged = other.clone();
+        for weights in [(1, -2), (-2, -2), (-2, 1), (2, 0), (0, 2), (-1, -1)] {
+            let sources = [(None, weights.0), (Some(&other), weights.1)];
+            assert_eq!(merged.merge(&sources), refused, "{weights:?}");
+            assert_eq!(merged, other, "{weights:?}");
+        }
+
+        // `test_merge_overflow_large_weight`.
+        let other = counted(2, 2, 4, &[("foo", 4)]);
+        let mut merged = other.clone();
+        for weights in [
+            (i64::MAX, -4_000_000_000),
+            (8_000_000_000, -4_000_000_000),
+            (-8_000_000_000, 4_000_000_000),
+            (-800_000_000_000, 8_000_000_000),
+            (-1, -1),
+            (-5, -4),
+        ] {
+            let sources = [(None, weights.0), (Some(&other), weights.1)];
+            assert_eq!(merged.merge(&sources), refused, "{weights:?}");
+            assert_eq!(merged, other, "{weights:?}");
+        }
+        // Huge weights are fine as long as every step fits.
+        let sources = [
+            (None, -922_337_203_685_477_500),
+            (Some(&other), 922_337_203_685_477_502),
+        ];
+        assert_eq!(merged.merge(&sources), Ok(()));
+        assert_eq!(merged, counted(2, 2, 4, &[("foo", 8)]));
+
+        // Every counter is checked before the first is written: here only
+        // the last one has no room.
+        let source = holding(3, 2, 1, &[1, 2, 3, 4, 5, 128], 15);
+        let mut merged = holding(3, 2, 1, &[9, 9, 9, 9, 9, 9], 27);
+        let before = merged.clone();
+        assert_eq!(merged.merge(&[(Some(&source), 2)]), refused);
+        assert_eq!(merged, before);
+        assert_eq!(merged.merge(&[(None, 1), (Some(&source), 1)]), Ok(()));
+        assert_eq!(merged, holding(3, 2, 1, &[10, 11, 12, 13, 14, 137], 42));
+    }
+
+    #[test]
+    fn a_counter_may_be_filled_to_its_maximum_by_a_merge() {
+        for cell_size in [1, 2, 4, 8] {
+            let largest = cell_max(cell_size);
+            let most = counted(1, 1, cell_size, &[("a", largest as i64 - 1)]);
+            let one = counted(1, 1, cell_size, &[("a", 1)]);
+            let mut merged = CountMinSketch::new(1, 1, cell_size).unwrap();
+            assert_eq!(merged.merge(&[(Some(&most), 1), (Some(&one), 1)]), Ok(()));
+            assert_eq!((merged.query(b"a"), merged.count()), (largest, largest));
+            // One more is too much, and so is one below zero.
+            let full = merged.clone();
+            for sources in [
+                [(None, 1), (Some(&one), 1)],
+                [(Some(&one), -1), (Some(&one), 0)],
+            ] {
+                assert_eq!(merged.merge(&sources), Err(MergeError::Overflow));
+                assert_eq!(merged, full);
+            }
+            assert_eq!(merged.merge(&[(None, 1), (Some(&most), -1)]), Ok(()));
+            assert_eq!(merged, one);
+        }
+    }
+
+    #[test]
+    fn a_sum_is_added_up_in_the_order_of_the_sources() {
+        let refused = Err(MergeError::Overflow);
+        // A quarter of the range of a signed 64-bit integer in one counter.
+        let quarter = counted(1, 1, 8, &[("a", 1 << 62)]);
+        let one = counted(1, 1, 8, &[("a", 1)]);
+        let mut merged = CountMinSketch::new(1, 1, 8).unwrap();
+        // Two quarters do not fit, even though the third source takes one
+        // back; in another order the same sources merge.
+        let sources = [
+            (Some(&quarter), 1),
+            (Some(&quarter), 1),
+            (Some(&quarter), -1),
+        ];
+        assert_eq!(merged.merge(&sources), refused);
+        assert_eq!(merged, CountMinSketch::new(1, 1, 8).unwrap());
+        let sources = [
+            (Some(&quarter), 1),
+            (Some(&quarter), -1),
+            (Some(&quarter), 1),
+        ];
+        assert_eq!(merged.merge(&sources), Ok(()));
+        assert_eq!(merged, quarter);
+
+        // A product that does not fit refuses the merge by itself.
+        let sources = [(Some(&quarter), 2), (Some(&quarter), -1)];
+        assert_eq!(merged.merge(&sources), refused);
+        // On the way a sum may be as negative as an integer gets.
+        let sources = [
+            (Some(&one), i64::MIN),
+            (Some(&one), i64::MAX),
+            (Some(&one), 2),
+        ];
+        assert_eq!(merged.merge(&sources), Ok(()));
+        assert_eq!(merged, one);
+        let sources = [(Some(&one), i64::MIN), (Some(&one), -1)];
+        assert_eq!(merged.merge(&sources), refused);
+        assert_eq!(merged, one);
+    }
+
+    #[test]
+    fn the_total_count_of_a_merge_has_to_fit_as_well() {
+        // Two items with counters of their own: three times each of them
+        // fits a counter, three times their total does not fit the count.
+        let source = counted(1000, 1, 8, &[("a", 1 << 61), ("b", 1 << 61)]);
+        assert_eq!([source.query(b"a"), source.query(b"b")], [1 << 61; 2]);
+        let mut merged = CountMinSketch::new(1000, 1, 8).unwrap();
+        assert_eq!(
+            merged.merge(&[(Some(&source), 3)]),
+            Err(MergeError::Overflow)
+        );
+        assert_eq!(merged, CountMinSketch::new(1000, 1, 8).unwrap());
+        assert_eq!(
+            merged.merge(&[(Some(&source), 1), (Some(&source), 1)]),
+            Err(MergeError::Overflow)
+        );
+        // The largest count there is can be merged, and taken out again.
+        let full = counted(1000, 1, 8, &[("a", i64::MAX)]);
+        assert_eq!(merged.merge(&[(Some(&full), 1)]), Ok(()));
+        assert_eq!(merged.count(), i64::MAX as u64);
+        assert_eq!(merged.merge(&[(None, 1), (Some(&full), -1)]), Ok(()));
+        assert_eq!(merged, CountMinSketch::new(1000, 1, 8).unwrap());
+    }
+
+    #[test]
+    fn only_sketches_of_one_layout_are_merged() {
+        let sketch = CountMinSketch::new(4, 5, 2).unwrap();
+        assert_eq!(sketch.can_merge(&sketch.clone()), Ok(()));
+        // The same number of counters is not the same dimensions.
+        for (width, depth) in [(5, 4), (4, 6), (3, 5), (20, 1), (2, 10)] {
+            let other = CountMinSketch::new(width, depth, 2).unwrap();
+            assert_eq!(sketch.can_merge(&other), Err(MergeError::Dimensions));
+        }
+        for cell_size in [1, 4, 8] {
+            let other = CountMinSketch::new(4, 5, cell_size).unwrap();
+            assert_eq!(sketch.can_merge(&other), Err(MergeError::CellSize));
+            // The dimensions are looked at first.
+            let other = CountMinSketch::new(5, 4, cell_size).unwrap();
+            assert_eq!(sketch.can_merge(&other), Err(MergeError::Dimensions));
+        }
+
+        // A merge reads no sketch it has not asked this of, wherever the
+        // sketch stands among the sources.
+        let fine = counted(4, 5, 2, &[("a", 3)]);
+        let narrow = counted(4, 5, 1, &[("a", 3)]);
+        let turned = counted(5, 4, 2, &[("a", 3)]);
+        let mut merged = counted(4, 5, 2, &[("kept", 1)]);
+        for (source, error) in [
+            (&narrow, MergeError::CellSize),
+            (&turned, MergeError::Dimensions),
+        ] {
+            assert_eq!(merged.merge(&[(Some(source), 1)]), Err(error));
+            assert_eq!(
+                merged.merge(&[(Some(&fine), 1), (None, 1), (Some(source), 0)]),
+                Err(error)
+            );
+            assert_eq!(merged, counted(4, 5, 2, &[("kept", 1)]));
+        }
     }
 }

@@ -39,6 +39,15 @@ const INVALID_INCREMENT: &str = "-CMS: invalid increment\r\n";
 const OVERFLOW: &str = "-CMS: INCRBY overflow\r\n";
 const UNDERFLOW: &str = "-CMS: INCRBY underflow\r\n";
 const QUERY_ARITY: &str = "-ERR wrong number of arguments for 'cms.query' command\r\n";
+const MERGE_ARITY: &str = "-ERR wrong number of arguments for 'cms.merge' command\r\n";
+const INVALID_NUMKEYS: &str = "-CMS: invalid numkeys\r\n";
+const NUMKEYS_NOT_POSITIVE: &str = "-CMS: Number of keys must be positive\r\n";
+const WRONG_KEY_COUNT: &str = "-CMS: wrong number of keys\r\n";
+const WRONG_KEY_OR_WEIGHT_COUNT: &str = "-CMS: wrong number of keys/weights\r\n";
+const INVALID_WEIGHT: &str = "-CMS: invalid weight value\r\n";
+const DIMENSIONS_DIFFER: &str = "-CMS: width/depth is not equal\r\n";
+const CELL_SIZE_DIFFERS: &str = "-CMS: cell size is not equal\r\n";
+const MERGE_OVERFLOW: &str = "-CMS: MERGE overflow\r\n";
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -2283,5 +2292,1074 @@ fn cms_query_never_observes_a_command_half_counted() {
     assert_eq!(
         sketch(&cache, "s"),
         Some((None, counted(1000, 5, 4, &pairs)))
+    );
+}
+
+/// Runs a command that must reply OK.
+fn ok(cache: &MyCache, args: &[&str]) {
+    assert_eq!(text(run(cache, args)), "+OK\r\n", "{args:?}");
+}
+
+/// The total count of the sketch at `key`.
+fn total(cache: &MyCache, key: &str) -> u64 {
+    sketch(cache, key).unwrap().1.count()
+}
+
+/// `count` items named `prefix0`, `prefix1` and so on.
+fn names(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|item| format!("{prefix}{item}")).collect()
+}
+
+/// CMS.QUERY of all of `items` in one command.
+fn estimates_of(cache: &MyCache, key: &str, items: &[String]) -> Vec<i64> {
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    estimates(cache, key, &items)
+}
+
+/// Counts every one of `items` once, in one command.
+fn count_once(cache: &MyCache, key: &str, items: &[String]) {
+    let mut args = vec!["CMS.INCRBY", key];
+    for item in items {
+        args.extend([item.as_str(), "1"]);
+    }
+    let reply = estimates_from(run(cache, &args));
+    assert_eq!(reply, vec![1; items.len()]);
+}
+
+fn estimates_from(reply: Value) -> Vec<i64> {
+    let Value::Array(Some(replies)) = reply else {
+        panic!("not an array of estimates: {reply:?}");
+    };
+    replies
+        .into_iter()
+        .map(|estimate| match estimate {
+            Value::Integer(estimate) => estimate,
+            other => panic!("not an estimate: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn cms_merge_stores_the_sum_of_its_sources_in_the_destination() {
+    let cache = MyCache::new(2).unwrap();
+    // `test_merge` of RedisBloom's own tests.
+    for key in ["small_1", "small_2", "small_3"] {
+        ok(&cache, &["CMS.INITBYDIM", key, "20", "5"]);
+    }
+    for key in ["large_4", "large_5", "large_6"] {
+        ok(&cache, &["CMS.INITBYDIM", key, "2000", "10"]);
+    }
+    // Empty sketches merge into an empty one.
+    let reply = run(&cache, &["CMS.MERGE", "small_3", "2", "small_1", "small_2"]);
+    assert_eq!(reply.encode_proto(2), b"+OK\r\n");
+    assert_eq!(reply.encode_proto(3), b"+OK\r\n");
+    assert_eq!(sketch(&cache, "small_3"), Some((None, empty(20, 5, 4))));
+    ok(&cache, &["CMS.MERGE", "large_6", "2", "large_4", "large_5"]);
+    assert_eq!(sketch(&cache, "large_6"), Some((None, empty(2000, 10, 4))));
+
+    for key in ["small_1", "small_2", "large_4", "large_5"] {
+        let count = ["CMS.INCRBY", key, "a", "21"];
+        assert_eq!(text(run(&cache, &count)), "*1\r\n:21\r\n");
+    }
+    ok(&cache, &["cms.merge", "small_3", "2", "small_1", "small_2"]);
+    assert_eq!(estimates(&cache, "small_3", &["a"]), [42]);
+    let both = Some((None, counted(20, 5, 4, &[("a", 42)])));
+    assert_eq!(sketch(&cache, "small_3"), both);
+    ok(&cache, &["CMS.MERGE", "large_6", "2", "large_4", "large_5"]);
+    assert_eq!(estimates(&cache, "large_6", &["a"]), [42]);
+    assert_eq!(total(&cache, "large_6"), 42);
+
+    // Sketches of other dimensions are not merged, and nothing changes.
+    let mixed = ["CMS.MERGE", "small_3", "2", "small_2", "large_5"];
+    assert_eq!(text(run(&cache, &mixed)), DIMENSIONS_DIFFER);
+    assert_eq!(sketch(&cache, "small_3"), both);
+
+    // The destination is not added to: what it held is gone after a merge
+    // that does not name it as a source.
+    let count = ["CMS.INCRBY", "small_3", "old", "5"];
+    assert_eq!(text(run(&cache, &count)), "*1\r\n:5\r\n");
+    ok(&cache, &["CMS.MERGE", "small_3", "1", "small_1"]);
+    let one = Some((None, counted(20, 5, 4, &[("a", 21)])));
+    assert_eq!(sketch(&cache, "small_3"), one);
+    // The sources are only read, and a source may be named again.
+    assert_eq!(sketch(&cache, "small_1"), one);
+    ok(
+        &cache,
+        &["CMS.MERGE", "small_3", "3", "small_1", "small_2", "small_1"],
+    );
+    let three = Some((None, counted(20, 5, 4, &[("a", 63)])));
+    assert_eq!(sketch(&cache, "small_3"), three);
+}
+
+#[test]
+fn cms_merge_weighs_its_sources_and_takes_one_out_with_a_negative_weight() {
+    let cache = MyCache::new(2).unwrap();
+    // `test_merge_success` of RedisBloom's own tests.
+    let (foo, bar, baz) = (names("foo", 100), names("bar", 100), names("baz", 100));
+    for key in ["cms1", "cms2", "cms3", "cms4", "cms5", "cms6"] {
+        ok(&cache, &["CMS.INITBYDIM", key, "1000", "5"]);
+    }
+    count_once(&cache, "cms1", &foo);
+    count_once(&cache, "cms2", &bar);
+    count_once(&cache, "cms3", &baz);
+    let (ones, zeros) = (vec![1; 100], vec![0; 100]);
+
+    let merge = [
+        "CMS.MERGE",
+        "cms4",
+        "2",
+        "cms1",
+        "cms2",
+        "weights",
+        "1",
+        "1",
+    ];
+    ok(&cache, &merge);
+    assert_eq!(estimates_of(&cache, "cms4", &foo), ones);
+    assert_eq!(estimates_of(&cache, "cms4", &bar), ones);
+
+    let merge = [
+        "CMS.MERGE",
+        "cms5",
+        "3",
+        "cms1",
+        "cms2",
+        "cms3",
+        "weights",
+        "1",
+        "1",
+        "1",
+    ];
+    ok(&cache, &merge);
+    for items in [&foo, &bar, &baz] {
+        assert_eq!(estimates_of(&cache, "cms5", items), ones);
+    }
+    assert_eq!(total(&cache, "cms5"), 300);
+
+    // The third sketch out of the three, with the negative weight in either
+    // place.
+    for merge in [
+        [
+            "CMS.MERGE",
+            "cms6",
+            "2",
+            "cms5",
+            "cms3",
+            "weights",
+            "1",
+            "-1",
+        ],
+        [
+            "CMS.MERGE",
+            "cms6",
+            "2",
+            "cms3",
+            "cms5",
+            "weights",
+            "-1",
+            "1",
+        ],
+    ] {
+        ok(&cache, &merge);
+        assert_eq!(total(&cache, "cms6"), 200);
+        assert_eq!(estimates_of(&cache, "cms6", &foo), ones);
+        assert_eq!(estimates_of(&cache, "cms6", &bar), ones);
+        assert_eq!(estimates_of(&cache, "cms6", &baz), zeros);
+    }
+    let (_, without) = sketch(&cache, "cms6").unwrap();
+    assert_eq!(Some((None, without.clone())), sketch(&cache, "cms4"));
+
+    // It cannot be taken out a second time: no counter goes below zero.
+    for merge in [
+        [
+            "CMS.MERGE",
+            "cms6",
+            "2",
+            "cms6",
+            "cms3",
+            "weights",
+            "1",
+            "-1",
+        ],
+        [
+            "CMS.MERGE",
+            "cms6",
+            "2",
+            "cms3",
+            "cms6",
+            "weights",
+            "-1",
+            "1",
+        ],
+    ] {
+        assert_eq!(text(run(&cache, &merge)), MERGE_OVERFLOW);
+        assert_eq!(sketch(&cache, "cms6"), Some((None, without.clone())));
+    }
+}
+
+#[test]
+fn cms_merge_into_one_of_its_sources_reads_it_as_it_was() {
+    let cache = MyCache::new(2).unwrap();
+    // `test_merge_success_large` of RedisBloom's own tests.
+    let (foo, bar) = (names("foo", 1000), names("bar", 1000));
+    for key in ["cms1", "cms2", "cms3"] {
+        ok(&cache, &["CMS.INITBYDIM", key, "3000", "30"]);
+    }
+    count_once(&cache, "cms1", &foo);
+    count_once(&cache, "cms2", &foo);
+    count_once(&cache, "cms3", &bar);
+    let all = |estimate: i64| vec![estimate; 1000];
+    let merge = |second: &str, weights: [&str; 2]| {
+        let args = ["CMS.MERGE", "cms1", "2", "cms1", second, "weights"];
+        run(&cache, &[&args[..], &weights].concat())
+    };
+
+    assert_eq!(text(merge("cms2", ["1", "-1"])), "+OK\r\n");
+    assert_eq!(sketch(&cache, "cms1"), Some((None, empty(3000, 30, 4))));
+    assert_eq!(text(merge("cms2", ["1", "2"])), "+OK\r\n");
+    assert_eq!(total(&cache, "cms1"), 2000);
+    assert_eq!(estimates_of(&cache, "cms1", &foo), all(2));
+    assert_eq!(text(merge("cms2", ["1", "-1"])), "+OK\r\n");
+    assert_eq!(total(&cache, "cms1"), 1000);
+    assert_eq!(estimates_of(&cache, "cms1", &foo), all(1));
+
+    // Add the third sketch ten times, then take it out two at a time.
+    for round in 1..=10 {
+        assert_eq!(text(merge("cms3", ["1", "1"])), "+OK\r\n");
+        assert_eq!(estimates_of(&cache, "cms1", &bar), all(round));
+        assert_eq!(estimates_of(&cache, "cms1", &foo), all(1));
+    }
+    assert_eq!(total(&cache, "cms1"), 11_000);
+    for left in [8, 6, 4, 2, 0] {
+        assert_eq!(text(merge("cms3", ["1", "-2"])), "+OK\r\n");
+        assert_eq!(estimates_of(&cache, "cms1", &bar), all(left));
+        assert_eq!(estimates_of(&cache, "cms1", &foo), all(1));
+    }
+    assert_eq!(text(merge("cms3", ["1", "-1"])), MERGE_OVERFLOW);
+    assert_eq!(sketch(&cache, "cms1"), sketch(&cache, "cms2"));
+
+    // The destination need not come first and may be named more than once:
+    // each time it is read as it was before the command.
+    let merge = [
+        "CMS.MERGE",
+        "cms1",
+        "4",
+        "cms3",
+        "cms1",
+        "cms2",
+        "cms1",
+        "WEIGHTS",
+        "2",
+        "3",
+        "0",
+        "4",
+    ];
+    ok(&cache, &merge);
+    assert_eq!(estimates_of(&cache, "cms1", &foo), all(7));
+    assert_eq!(estimates_of(&cache, "cms1", &bar), all(2));
+    assert_eq!(total(&cache, "cms1"), 9_000);
+    ok(&cache, &["CMS.MERGE", "cms1", "1", "cms1"]);
+    assert_eq!(total(&cache, "cms1"), 9_000);
+    // The other sketches were only read.
+    assert_eq!(estimates_of(&cache, "cms2", &foo), all(1));
+    assert_eq!(estimates_of(&cache, "cms3", &bar), all(1));
+    assert_eq!((total(&cache, "cms2"), total(&cache, "cms3")), (1000, 1000));
+}
+
+#[test]
+fn cms_merge_whose_sums_do_not_fit_is_refused_and_changes_nothing() {
+    let cache = MyCache::new(2).unwrap();
+    let merge = |weights: [&str; 2]| {
+        let args = ["CMS.MERGE", "cms1", "2", "cms1", "cms2", "weights"];
+        text(run(&cache, &[&args[..], &weights].concat()))
+    };
+    // `test_merge_overflow_large_cell`: four billion fits four bytes.
+    for key in ["cms1", "cms2"] {
+        ok(&cache, &["CMS.INITBYDIM", key, "2", "2"]);
+        let count = ["CMS.INCRBY", key, "foo", "4000000000"];
+        assert_eq!(text(run(&cache, &count)), "*1\r\n:4000000000\r\n");
+    }
+    let before = sketch(&cache, "cms1");
+    for weights in [
+        ["1", "-2"],
+        ["-2", "-2"],
+        ["-2", "1"],
+        ["2", "0"],
+        ["0", "2"],
+        ["-1", "-1"],
+    ] {
+        assert_eq!(merge(weights), MERGE_OVERFLOW, "{weights:?}");
+    }
+    for key in ["cms1", "cms2"] {
+        assert_eq!(sketch(&cache, key), before, "{key}");
+        assert_eq!(total(&cache, key), 4_000_000_000);
+        assert_eq!(estimates(&cache, key, &["foo"]), [4_000_000_000]);
+    }
+
+    // `test_merge_overflow_large_weight`.
+    assert_eq!(text(run(&cache, &["DEL", "cms1", "cms2"])), ":2\r\n");
+    for key in ["cms1", "cms2"] {
+        ok(&cache, &["CMS.INITBYDIM", key, "2", "2"]);
+        let count = ["CMS.INCRBY", key, "foo", "4"];
+        assert_eq!(text(run(&cache, &count)), "*1\r\n:4\r\n");
+    }
+    let before = sketch(&cache, "cms1");
+    for weights in [
+        ["9223372036854775807", "-4000000000"],
+        ["8000000000", "-4000000000"],
+        ["-8000000000", "4000000000"],
+        ["-800000000000", "8000000000"],
+        ["-1", "-1"],
+        ["-5", "-4"],
+    ] {
+        assert_eq!(merge(weights), MERGE_OVERFLOW, "{weights:?}");
+    }
+    for key in ["cms1", "cms2"] {
+        assert_eq!(sketch(&cache, key), before, "{key}");
+        assert_eq!(estimates(&cache, key, &["foo"]), [4]);
+    }
+    // Weights this large are fine as long as every step of the sum fits.
+    let weights = ["-922337203685477500", "922337203685477502"];
+    assert_eq!(merge(weights), "+OK\r\n");
+    assert_eq!(total(&cache, "cms1"), 8);
+    assert_eq!(estimates(&cache, "cms1", &["foo"]), [8]);
+}
+
+#[test]
+fn cms_merge_needs_sketches_with_counters_of_one_width() {
+    let cache = MyCache::new(2).unwrap();
+    // `test_merge_cell_size` of RedisBloom's own tests.
+    for key in ["a", "b", "dest"] {
+        ok(&cache, &["CMS.INITBYDIM", key, "20", "5", "CELL_SIZE", "2"]);
+    }
+    let count = ["CMS.INCRBY", "a", "x", "10"];
+    assert_eq!(text(run(&cache, &count)), "*1\r\n:10\r\n");
+    let count = ["CMS.INCRBY", "b", "x", "7"];
+    assert_eq!(text(run(&cache, &count)), "*1\r\n:7\r\n");
+    ok(&cache, &["CMS.MERGE", "dest", "2", "a", "b"]);
+    assert_eq!(estimates(&cache, "dest", &["x"]), [17]);
+    let summed = Some((None, counted(20, 5, 2, &[("x", 17)])));
+    assert_eq!(sketch(&cache, "dest"), summed);
+    // Merging past what two bytes hold is refused.
+    let merge = ["CMS.MERGE", "dest", "2", "a", "b", "WEIGHTS", "1000", "1"];
+    ok(&cache, &merge);
+    let weighted = Some((None, counted(20, 5, 2, &[("x", 10_007)])));
+    assert_eq!(sketch(&cache, "dest"), weighted);
+    let merge = ["CMS.MERGE", "dest", "2", "a", "b", "WEIGHTS", "10000", "1"];
+    assert_eq!(text(run(&cache, &merge)), MERGE_OVERFLOW);
+    assert_eq!(sketch(&cache, "dest"), weighted);
+
+    // `test_merge_cell_size_mismatch`.
+    ok(
+        &cache,
+        &["CMS.INITBYDIM", "small", "20", "5", "CELL_SIZE", "1"],
+    );
+    ok(
+        &cache,
+        &["CMS.INITBYDIM", "large", "20", "5", "CELL_SIZE", "4"],
+    );
+    for merge in [
+        ["CMS.MERGE", "large", "1", "small"],
+        ["CMS.MERGE", "small", "1", "large"],
+        ["CMS.MERGE", "dest", "1", "small"],
+    ] {
+        assert_eq!(text(run(&cache, &merge)), CELL_SIZE_DIFFERS, "{merge:?}");
+    }
+    assert_eq!(sketch(&cache, "dest"), weighted);
+    assert_eq!(sketch(&cache, "small"), Some((None, empty(20, 5, 1))));
+    assert_eq!(sketch(&cache, "large"), Some((None, empty(20, 5, 4))));
+}
+
+#[test]
+fn cms_merge_looks_at_the_destination_then_the_arguments_then_each_source() {
+    let cache = MyCache::new(2).unwrap();
+    for (create, reply) in [
+        (&["SET", "text", "value"][..], "+OK\r\n"),
+        (&["CF.RESERVE", "cuckoo", "100"], "+OK\r\n"),
+        (&["CMS.INITBYDIM", "s", "100", "3"], "+OK\r\n"),
+        (&["CMS.INITBYDIM", "t", "100", "3"], "+OK\r\n"),
+        (&["CMS.INCRBY", "t", "a", "5"], "*1\r\n:5\r\n"),
+        (&["CMS.INCRBY", "s", "kept", "2"], "*1\r\n:2\r\n"),
+        // The dimensions of `s` with other counters, and its counters in
+        // other dimensions, with as many of them.
+        (
+            &["CMS.INITBYDIM", "narrow", "100", "3", "CELL_SIZE", "1"],
+            "+OK\r\n",
+        ),
+        (&["CMS.INITBYDIM", "turned", "3", "100"], "+OK\r\n"),
+        (
+            &["CMS.INITBYDIM", "other", "50", "6", "CELL_SIZE", "8"],
+            "+OK\r\n",
+        ),
+    ] {
+        assert_eq!(text(run(&cache, create)), reply, "{create:?}");
+    }
+    let before = sketch(&cache, "s");
+    let merge = |rest: &[&str]| text(run(&cache, &[&["CMS.MERGE"][..], rest].concat()));
+
+    // The number of arguments comes first, whatever the destination holds.
+    for rest in [&[][..], &["s"], &["s", "1"], &["none", "x"], &["text", "0"]] {
+        assert_eq!(merge(rest), MERGE_ARITY, "{rest:?}");
+    }
+    // Then the destination, before any argument after it is read. This
+    // command creates no sketch.
+    for rest in [
+        &["1", "t"][..],
+        &["x", "t"],
+        &["0", "t"],
+        &["5", "t"],
+        &["1", "t", "WEIGHTS", "x"],
+        &["1", "none"],
+        &["1", "text"],
+    ] {
+        let missing = [&["none"][..], rest].concat();
+        assert_eq!(merge(&missing), KEY_NOT_FOUND, "{rest:?}");
+        for key in ["text", "cuckoo"] {
+            let other = [&[key][..], rest].concat();
+            assert_eq!(merge(&other), WRONG_TYPE, "{key} {rest:?}");
+        }
+    }
+    assert_eq!(text(run(&cache, &["EXISTS", "none"])), ":0\r\n");
+    assert_eq!(text(run(&cache, &["GET", "text"])), "$5\r\nvalue\r\n");
+
+    // Then the count and the number of arguments it asks for, before any
+    // source is looked at.
+    for (rest, reply) in [
+        (&["x", "none"][..], INVALID_NUMKEYS),
+        (&["1.0", "t"], INVALID_NUMKEYS),
+        (&["0", "none"], NUMKEYS_NOT_POSITIVE),
+        (&["-1", "t", "t"], NUMKEYS_NOT_POSITIVE),
+        (&["2", "none"], WRONG_KEY_COUNT),
+        (&["1", "text", "none"], WRONG_KEY_COUNT),
+        (&["1", "none", "WEIGHTS"], WRONG_KEY_OR_WEIGHT_COUNT),
+        (&["2", "none", "weights", "1"], WRONG_KEY_OR_WEIGHT_COUNT),
+        (
+            &["1", "none", "text", "WEIGHTS", "1", "1"],
+            WRONG_KEY_OR_WEIGHT_COUNT,
+        ),
+        (&["1", "weights"], WRONG_KEY_OR_WEIGHT_COUNT),
+    ] {
+        let args = [&["s"][..], rest].concat();
+        assert_eq!(merge(&args), reply, "{rest:?}");
+    }
+
+    // Then the sources one after the other: the weight of a source, the key,
+    // its dimensions and the width of its counters. The first thing wrong
+    // decides the reply.
+    for (rest, reply) in [
+        (&["1", "none"][..], KEY_NOT_FOUND),
+        (&["1", "text"], WRONG_TYPE),
+        (&["1", "cuckoo"], WRONG_TYPE),
+        (&["1", "turned"], DIMENSIONS_DIFFER),
+        (&["1", "narrow"], CELL_SIZE_DIFFERS),
+        // Other dimensions and other counters: the dimensions are named.
+        (&["1", "other"], DIMENSIONS_DIFFER),
+        (&["1", "t", "WEIGHTS", "x"], INVALID_WEIGHT),
+        (&["1", "t", "WEIGHTS", "1.5"], INVALID_WEIGHT),
+        // A weight is read before its own key is looked at,
+        (&["1", "none", "WEIGHTS", "x"], INVALID_WEIGHT),
+        (&["1", "text", "WEIGHTS", "x"], INVALID_WEIGHT),
+        (&["2", "t", "none", "WEIGHTS", "1", "x"], INVALID_WEIGHT),
+        (&["2", "t", "turned", "WEIGHTS", "1", "x"], INVALID_WEIGHT),
+        // but after everything about the sources before it.
+        (&["2", "none", "t", "WEIGHTS", "1", "x"], KEY_NOT_FOUND),
+        (&["2", "text", "t", "WEIGHTS", "1", "x"], WRONG_TYPE),
+        (
+            &["2", "turned", "t", "WEIGHTS", "1", "x"],
+            DIMENSIONS_DIFFER,
+        ),
+        (
+            &["2", "narrow", "t", "WEIGHTS", "1", "x"],
+            CELL_SIZE_DIFFERS,
+        ),
+        (
+            &["3", "t", "narrow", "none", "WEIGHTS", "1", "1", "x"],
+            CELL_SIZE_DIFFERS,
+        ),
+        // The first source that cannot be used hides the ones after it.
+        (&["2", "none", "text"], KEY_NOT_FOUND),
+        (&["2", "text", "none"], WRONG_TYPE),
+        (&["2", "turned", "none"], DIMENSIONS_DIFFER),
+        (&["2", "narrow", "turned"], CELL_SIZE_DIFFERS),
+        (&["3", "t", "s", "narrow"], CELL_SIZE_DIFFERS),
+        // Sums that do not fit are found last.
+        (
+            &["2", "t", "none", "WEIGHTS", "9223372036854775807", "1"],
+            KEY_NOT_FOUND,
+        ),
+        (
+            &["2", "t", "turned", "WEIGHTS", "-1", "1"],
+            DIMENSIONS_DIFFER,
+        ),
+        (
+            &["2", "t", "t", "WEIGHTS", "9223372036854775807", "x"],
+            INVALID_WEIGHT,
+        ),
+        (
+            &["1", "t", "WEIGHTS", "9223372036854775807"],
+            MERGE_OVERFLOW,
+        ),
+        (&["1", "t", "WEIGHTS", "-1"], MERGE_OVERFLOW),
+    ] {
+        let args = [&["s"][..], rest].concat();
+        assert_eq!(merge(&args), reply, "{rest:?}");
+        assert_eq!(sketch(&cache, "s"), before, "{rest:?}");
+    }
+    assert_eq!(merge(&["s", "2", "t", "s", "WEIGHTS", "3", "1"]), "+OK\r\n");
+    let pairs = [("kept", 2), ("a", 15)];
+    assert_eq!(
+        sketch(&cache, "s"),
+        Some((None, counted(100, 3, 4, &pairs)))
+    );
+}
+
+#[test]
+fn cms_merge_keeps_the_ttl_of_the_destination_and_reads_no_expired_sketch() {
+    let cache = MyCache::new(2).unwrap();
+    let at = |clock: u64, args: &[&str]| text(apply(&cache, command(args), clock, None));
+    for key in ["d", "s", "brief"] {
+        let create = ["CMS.INITBYDIM", key, "16", "2", "CELL_SIZE", "1"];
+        assert_eq!(at(1, &create), "+OK\r\n");
+    }
+    assert_eq!(at(2, &["CMS.INCRBY", "s", "a", "3"]), "*1\r\n:3\r\n");
+    assert_eq!(at(2, &["CMS.INCRBY", "brief", "a", "4"]), "*1\r\n:4\r\n");
+    assert_eq!(at(3, &["PEXPIRE", "d", "5000"]), ":1\r\n");
+    assert_eq!(at(3, &["PEXPIRE", "brief", "1000"]), ":1\r\n");
+
+    // The destination is changed, not replaced: it keeps its TTL, and that
+    // of a source means nothing to it.
+    let merge = ["CMS.MERGE", "d", "2", "s", "brief"];
+    assert_eq!(at(4, &merge), "+OK\r\n");
+    let stored = Some((Some(5003), counted(16, 2, 1, &[("a", 7)])));
+    assert_eq!(sketch(&cache, "d"), stored);
+    assert_eq!(at(1002, &merge), "+OK\r\n");
+    assert_eq!(sketch(&cache, "d"), stored);
+
+    // A source past its expiry is a missing key, by the clock of the write.
+    assert_eq!(at(1003, &merge), KEY_NOT_FOUND);
+    assert_eq!(sketch(&cache, "d"), stored);
+    assert_eq!(at(5002, &["CMS.MERGE", "d", "2", "s", "d"]), "+OK\r\n");
+    let stored = Some((Some(5003), counted(16, 2, 1, &[("a", 10)])));
+    assert_eq!(sketch(&cache, "d"), stored);
+    // So is the destination, and merging does not bring it back.
+    assert_eq!(at(5003, &["CMS.MERGE", "d", "1", "s"]), KEY_NOT_FOUND);
+    assert_eq!(at(5003, &["CMS.MERGE", "s", "2", "s", "d"]), KEY_NOT_FOUND);
+    assert_eq!(sketch(&cache, "d"), None);
+    assert_eq!(text(run(&cache, &["EXISTS", "d"])), ":0\r\n");
+    assert_eq!(
+        sketch(&cache, "s"),
+        Some((None, counted(16, 2, 1, &[("a", 3)])))
+    );
+}
+
+/// Merges the second key into the first until the first reads a hundred for
+/// `x`, and tells how often that took.
+const MERGE_UP_TO_A_HUNDRED: &str = "local rounds = 0 \
+     while redis.call('CMS.QUERY', KEYS[1], 'x')[1] < 100 do \
+       redis.call('CMS.MERGE', KEYS[1], 2, KEYS[1], KEYS[2]) \
+       rounds = rounds + 1 \
+     end \
+     return rounds";
+
+#[test]
+fn cms_merge_runs_inside_exec_and_lua() {
+    let cache = MyCache::new(2).unwrap();
+    assert_eq!(text(run(&cache, &["SET", "text", "value"])), "+OK\r\n");
+    let transaction = exec(&[
+        &["CMS.MERGE", "d", "1", "a"],
+        &["CMS.INITBYDIM", "d", "50", "4", "CELL_SIZE", "1"],
+        &["CMS.INITBYDIM", "a", "50", "4", "CELL_SIZE", "1"],
+        &["CMS.INITBYDIM", "b", "50", "4", "CELL_SIZE", "1"],
+        &["CMS.INCRBY", "a", "x", "3", "y", "1"],
+        &["CMS.INCRBY", "b", "x", "10"],
+        &["CMS.MERGE", "d", "2", "a", "b", "WEIGHTS", "2", "5"],
+        &["CMS.QUERY", "d", "x", "y"],
+        // 56 and twenty times 10 do not fit one byte.
+        &["CMS.MERGE", "d", "2", "d", "b", "WEIGHTS", "1", "20"],
+        &["CMS.MERGE", "d", "2", "d", "a", "WEIGHTS", "1", "x"],
+        &["CMS.MERGE", "d", "1", "text"],
+        &["CMS.QUERY", "d", "x", "y"],
+    ]);
+    let reply = apply(&cache, transaction, 10, None);
+    let expected = format!(
+        "*12\r\n{KEY_NOT_FOUND}+OK\r\n+OK\r\n+OK\r\n*2\r\n:3\r\n:1\r\n*1\r\n:10\r\n+OK\r\n\
+         *2\r\n:56\r\n:2\r\n{MERGE_OVERFLOW}{INVALID_WEIGHT}{WRONG_TYPE}*2\r\n:56\r\n:2\r\n"
+    );
+    assert_eq!(String::from_utf8(reply.encode_proto(2)).unwrap(), expected);
+    assert_eq!(String::from_utf8(reply.encode_proto(3)).unwrap(), expected);
+    let pairs = [("x", 56), ("y", 2)];
+    assert_eq!(sketch(&cache, "d"), Some((None, counted(50, 4, 1, &pairs))));
+
+    // A script passes the count and the weights as numbers.
+    let script = eval(
+        "return redis.call('CMS.MERGE', KEYS[1], 2, KEYS[2], KEYS[3], 'WEIGHTS', 1, 2)",
+        &["d", "a", "b"],
+        &[],
+    );
+    assert_eq!(text(apply(&cache, script, 20, None)), "+OK\r\n");
+    let pairs = [("x", 23), ("y", 1)];
+    assert_eq!(sketch(&cache, "d"), Some((None, counted(50, 4, 1, &pairs))));
+
+    // What it merges can depend on what it has just read: 23 and eight
+    // times 10 is the first sum of at least a hundred.
+    let script = eval(MERGE_UP_TO_A_HUNDRED, &["d", "b"], &[]);
+    assert_eq!(text(apply(&cache, script, 30, None)), ":8\r\n");
+    let pairs = [("x", 103), ("y", 1)];
+    assert_eq!(sketch(&cache, "d"), Some((None, counted(50, 4, 1, &pairs))));
+    let script = eval(MERGE_UP_TO_A_HUNDRED, &["d", "b"], &[]);
+    assert_eq!(text(apply(&cache, script, 31, None)), ":0\r\n");
+
+    // An error of the command is one the script can catch.
+    for (clock, script, reply) in [
+        (
+            40,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 1, 'none')",
+            KEY_NOT_FOUND,
+        ),
+        (
+            41,
+            "return redis.pcall('CMS.MERGE', 'none', 1, KEYS[1])",
+            KEY_NOT_FOUND,
+        ),
+        (
+            42,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 1, 'text')",
+            WRONG_TYPE,
+        ),
+        (
+            43,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 1.5, KEYS[1])",
+            INVALID_NUMKEYS,
+        ),
+        (
+            44,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 0, KEYS[1])",
+            NUMKEYS_NOT_POSITIVE,
+        ),
+        (
+            45,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 2, KEYS[1])",
+            WRONG_KEY_COUNT,
+        ),
+        (
+            46,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 1, KEYS[1], 'weights')",
+            WRONG_KEY_OR_WEIGHT_COUNT,
+        ),
+        (
+            47,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 1, KEYS[1], 'WEIGHTS', 1.5)",
+            INVALID_WEIGHT,
+        ),
+        (
+            48,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 1, KEYS[1], 'WEIGHTS', 3)",
+            MERGE_OVERFLOW,
+        ),
+        (
+            49,
+            "return redis.pcall('CMS.MERGE', KEYS[1], 1)",
+            MERGE_ARITY,
+        ),
+    ] {
+        let failing = eval(script, &["d"], &[]);
+        assert_eq!(text(apply(&cache, failing, clock, None)), reply, "{script}");
+    }
+    assert_eq!(sketch(&cache, "d"), Some((None, counted(50, 4, 1, &pairs))));
+    assert_eq!(sketch(&cache, "none"), None);
+}
+
+#[test]
+fn cms_merge_writes_in_place_except_while_a_snapshot_scans() {
+    let cache = MyCache::new(2).unwrap();
+    for (clock, setup, reply) in [
+        (
+            1,
+            &["CMS.INITBYDIM", "d", "32", "3", "CELL_SIZE", "1"][..],
+            "+OK\r\n",
+        ),
+        (
+            1,
+            &["CMS.INITBYDIM", "s", "32", "3", "CELL_SIZE", "1"],
+            "+OK\r\n",
+        ),
+        (2, &["CMS.INCRBY", "s", "a", "5"], "*1\r\n:5\r\n"),
+        (
+            2,
+            &["CMS.INCRBY", "d", "a", "1", "b", "2"],
+            "*2\r\n:1\r\n:2\r\n",
+        ),
+    ] {
+        assert_eq!(text(apply(&cache, command(setup), clock, None)), reply);
+    }
+    let merge = |rest: &[&str]| command(&[&["CMS.MERGE", "d"][..], rest].concat());
+    let of = |pairs: &[(&str, i64)]| counted(32, 3, 1, pairs);
+
+    // Normally the destination is merged into where it is: no second array
+    // is allocated, and the sources are read where they are.
+    let (before, _) = held(&cache, "d");
+    let (source, _) = held(&cache, "s");
+    let add_three = merge(&["2", "d", "s", "WEIGHTS", "1", "3"]);
+    assert_eq!(text(apply(&cache, add_three, 3, None)), "+OK\r\n");
+    let (after, version) = held(&cache, "d");
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(version, 0);
+    assert_eq!(*after.read(), of(&[("a", 16), ("b", 2)]));
+
+    // In the `Start` phase the scan may be writing out the sketch it found.
+    // A merge leaves that one alone and builds its sums in a copy, which
+    // becomes the value of the key under a version of its own.
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let scanned = after;
+    let add = merge(&["2", "d", "s"]);
+    let reply = apply(&cache, add, 4, Some((&mut queue, &mut revision)));
+    assert_eq!(text(reply), "+OK\r\n");
+    let (current, version) = held(&cache, "d");
+    assert!(!Arc::ptr_eq(&scanned, &current));
+    assert_eq!(*scanned.read(), of(&[("a", 16), ("b", 2)]));
+    assert_eq!(*current.read(), of(&[("a", 21), ("b", 2)]));
+    assert_eq!((version, queue.len(), revision), (1, 1, 1));
+    // The record for the snapshot is the sketch the merge left, not the
+    // command: a replay does not read the sources again. It holds a copy of
+    // its own, which later writes to the key cannot reach.
+    let BaseOperation::Insert(recorded) = &queue[0].request else {
+        panic!("{:?}", queue[0].request);
+    };
+    let ValueObject::CountMin(copy) = &recorded.value else {
+        panic!("{:?}", recorded.value);
+    };
+    let copy = copy.clone();
+    assert_eq!((&recorded.key[..], recorded.expires_at), (&b"d"[..], 0));
+    assert!(!Arc::ptr_eq(&copy, &current));
+    assert_eq!(*copy.read(), of(&[("a", 21), ("b", 2)]));
+
+    // A merge that is refused keeps the value the key has: its copy is
+    // dropped, and neither a version nor a record is spent on it.
+    for rest in [
+        &["2", "d", "s", "WEIGHTS", "1", "100"][..],
+        &["2", "s", "none"],
+        &["x", "s"],
+        &["1", "s", "WEIGHTS", "x"],
+    ] {
+        let reply = apply(&cache, merge(rest), 5, Some((&mut queue, &mut revision)));
+        assert!(text(reply).starts_with("-CMS: "), "{rest:?}");
+        let (unchanged, version) = held(&cache, "d");
+        assert!(Arc::ptr_eq(&unchanged, &current));
+        assert_eq!((version, queue.len(), revision), (1, 1, 1));
+    }
+    assert_eq!(*current.read(), of(&[("a", 21), ("b", 2)]));
+
+    // Once the scan is over the key is written in place again, and the
+    // record keeps what it held.
+    assert_eq!(text(apply(&cache, merge(&["1", "s"]), 6, None)), "+OK\r\n");
+    let (later, _) = held(&cache, "d");
+    assert!(Arc::ptr_eq(&later, &current));
+    assert_eq!(*later.read(), of(&[("a", 5)]));
+    assert_eq!(*copy.read(), of(&[("a", 21), ("b", 2)]));
+    // No merge copied or changed its source.
+    let (same, _) = held(&cache, "s");
+    assert!(Arc::ptr_eq(&source, &same));
+    assert_eq!(*same.read(), of(&[("a", 5)]));
+}
+
+#[tokio::test]
+async fn cms_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
+    // `plain` merges in place. `snapshotting` is in the snapshot `Start`
+    // phase, where a merge works on a copy and its result is recorded, and a
+    // third replica is restored from that snapshot. The sketches are narrow,
+    // so counters are shared, and two bytes wide, so some sums do not fit.
+    let plain = MyCache::new(2).unwrap();
+    let snapshotting = MyCache::new(2).unwrap();
+    let mut clock = 0;
+    for setup in [
+        &["CMS.INITBYDIM", "d", "12", "2", "CELL_SIZE", "2"][..],
+        &["CMS.INITBYDIM", "a", "12", "2", "CELL_SIZE", "2"],
+        &["CMS.INITBYDIM", "b", "12", "2", "CELL_SIZE", "2"],
+        &["SET", "text", "value"],
+    ] {
+        clock += 1;
+        for cache in [&plain, &snapshotting] {
+            assert_eq!(text(apply(cache, command(setup), clock, None)), "+OK\r\n");
+        }
+    }
+    let scan = dump(&snapshotting).await;
+    let (in_place, _) = held(&plain, "d");
+
+    let mut queue = Vec::new();
+    let mut revision = 0;
+    let (mut merged, mut refused) = (0, 0);
+    for round in 0..300_usize {
+        let first = format!("item{}", round % 5);
+        let second = format!("item{}", round * 3 % 7);
+        let amount = (1 + round % 3).to_string();
+        let merge = match round % 7 {
+            0 => command(&["CMS.MERGE", "d", "2", "a", "b"]),
+            1 => command(&["CMS.MERGE", "d", "2", "d", "a"]),
+            // Refused once `a` has counted more than `d` holds somewhere.
+            2 => command(&["CMS.MERGE", "d", "2", "a", "d", "WEIGHTS", "-1", "1"]),
+            3 => command(&[
+                "CMS.MERGE",
+                "b",
+                "3",
+                "b",
+                "a",
+                "d",
+                "WEIGHTS",
+                "1",
+                "1",
+                "0",
+            ]),
+            // Refused once the counters of `a` are too large for the weight.
+            4 => command(&["CMS.MERGE", "d", "2", "a", "b", "WEIGHTS", "1000", "1"]),
+            5 => exec(&[
+                &["CMS.MERGE", "b", "1", "a"],
+                &["CMS.INCRBY", "b", &second, "1"],
+                &["CMS.MERGE", "d", "2", "b", "text"],
+                &[
+                    "CMS.MERGE",
+                    "d",
+                    "3",
+                    "b",
+                    "a",
+                    "b",
+                    "WEIGHTS",
+                    "2",
+                    "-1",
+                    "-1",
+                ],
+                &["CMS.QUERY", "d", &first, &second],
+            ]),
+            _ => eval(MERGE_UP_TO_A_HUNDRED, &["d", "a"], &[]),
+        };
+        let operations = [
+            command(&["CMS.INCRBY", "a", &first, &amount]),
+            command(&["CMS.INCRBY", "b", &second, "2", "x", "1"]),
+            merge,
+        ];
+        for operation in operations {
+            clock += 1;
+            let expected = text(apply(&plain, operation.clone(), clock, None));
+            let reply = apply(
+                &snapshotting,
+                operation,
+                clock,
+                Some((&mut queue, &mut revision)),
+            );
+            assert_eq!(text(reply), expected, "round {round}");
+            merged += usize::from(expected == "+OK\r\n");
+            refused += usize::from(expected == MERGE_OVERFLOW);
+        }
+        for key in ["d", "a", "b"] {
+            assert_eq!(sketch(&plain, key), sketch(&snapshotting, key), "{round}");
+        }
+    }
+    // Both happened often, and the sketches have counted a good deal.
+    assert!(merged > 100 && refused > 20, "{merged} {refused}");
+    let counted = (total(&plain, "a"), total(&plain, "b"));
+    assert!(counted.0 > 500 && counted.1 > 500, "{counted:?}");
+    // The plain replica never replaced the destination.
+    assert!(Arc::ptr_eq(&in_place, &held(&plain, "d").0));
+
+    let restored = restore(&scan, &queue, clock).await;
+    for key in ["d", "a", "b"] {
+        let expected = sketch(&plain, key);
+        assert!(expected.is_some());
+        assert_eq!(sketch(&restored, key), expected, "{key}");
+        let asked = ["item0", "item1", "item2", "item3", "item4", "x", "never"];
+        let read = estimates(&plain, key, &asked);
+        for (replica, cache) in [("snapshotting", &snapshotting), ("restored", &restored)] {
+            assert_eq!(estimates(cache, key, &asked), read, "{replica} {key}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cms_merge_snapshot_cas_replays_every_scan_cut() {
+    let cache = MyCache::new(2).unwrap();
+    let mut clock = 0;
+    let mut tick = || {
+        clock += 1;
+        clock
+    };
+    // Before the scan: a destination that stays, one that is deleted during
+    // the scan, one that expires during it, and a sketch to merge from.
+    for (setup, reply) in [
+        (
+            &["CMS.INITBYDIM", "old", "40", "3", "CELL_SIZE", "2"][..],
+            "+OK\r\n",
+        ),
+        (
+            &["CMS.INCRBY", "old", "a", "7", "b", "9"],
+            "*2\r\n:7\r\n:9\r\n",
+        ),
+        (
+            &["CMS.INITBYDIM", "from", "40", "3", "CELL_SIZE", "2"],
+            "+OK\r\n",
+        ),
+        (
+            &["CMS.INCRBY", "from", "a", "2", "c", "3"],
+            "*2\r\n:2\r\n:3\r\n",
+        ),
+        (
+            &["CMS.INITBYDIM", "gone", "40", "3", "CELL_SIZE", "2"],
+            "+OK\r\n",
+        ),
+        (&["CMS.INCRBY", "gone", "a", "3"], "*1\r\n:3\r\n"),
+        (
+            &["CMS.INITBYDIM", "brief", "40", "3", "CELL_SIZE", "2"],
+            "+OK\r\n",
+        ),
+        (&["CMS.INCRBY", "brief", "a", "5"], "*1\r\n:5\r\n"),
+        (&["PEXPIRE", "brief", "100"], ":1\r\n"),
+    ] {
+        assert_eq!(text(apply(&cache, command(setup), tick(), None)), reply);
+    }
+
+    // Each operation and whether it changes anything.
+    let operations = [
+        (command(&["CMS.MERGE", "old", "2", "old", "from"]), true),
+        (command(&["CMS.MERGE", "old", "2", "from", "none"]), false),
+        // The counters of `from` times this weight do not fit two bytes.
+        (
+            command(&["CMS.MERGE", "old", "1", "from", "WEIGHTS", "30000"]),
+            false,
+        ),
+        (
+            command(&["CMS.MERGE", "old", "1", "from", "WEIGHTS", "x"]),
+            false,
+        ),
+        (command(&["CMS.MERGE", "old", "5", "from"]), false),
+        (command(&["CMS.MERGE", "absent", "1", "from"]), false),
+        // The source changes after it was merged from, and is merged again.
+        (command(&["CMS.INCRBY", "from", "a", "1", "d", "4"]), true),
+        (
+            command(&["CMS.MERGE", "old", "2", "old", "from", "WEIGHTS", "2", "1"]),
+            true,
+        ),
+        // A destination with a TTL keeps it.
+        (command(&["CMS.MERGE", "brief", "2", "brief", "from"]), true),
+        (command(&["DEL", "gone"]), true),
+        (command(&["CMS.MERGE", "gone", "1", "from"]), false),
+        (
+            command(&["CMS.INITBYDIM", "gone", "40", "3", "CELL_SIZE", "2"]),
+            true,
+        ),
+        (command(&["CMS.MERGE", "gone", "2", "from", "from"]), true),
+        // A sketch that was merged from becomes a destination itself.
+        (
+            command(&[
+                "CMS.MERGE",
+                "from",
+                "2",
+                "from",
+                "gone",
+                "WEIGHTS",
+                "1",
+                "1",
+            ]),
+            true,
+        ),
+        // Merging a sketch into itself with weight one writes what it holds.
+        (command(&["CMS.MERGE", "old", "1", "old"]), true),
+        (
+            exec(&[
+                &["CMS.MERGE", "old", "1", "from"],
+                &["CMS.INCRBY", "old", "x", "1"],
+                &["CMS.MERGE", "old", "2", "old", "none"],
+                &["CMS.MERGE", "gone", "2", "old", "gone", "WEIGHTS", "1", "2"],
+            ]),
+            true,
+        ),
+        (eval(MERGE_UP_TO_A_HUNDRED, &["gone", "old"], &[]), true),
+    ];
+
+    let mut cuts = vec![dump(&cache).await];
+    let mut queue = Vec::new();
+    let mut revision = 7;
+    for (operation, changes) in operations {
+        let before = (queue.len(), revision);
+        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
+        cuts.push(dump(&cache).await);
+    }
+    // `brief` has expired by now. Merging into it finds no key, and
+    // replaying what was merged into it before must not bring it back.
+    while tick() < 400 {}
+    let late = command(&["CMS.MERGE", "brief", "1", "from"]);
+    let before = (queue.len(), revision);
+    let reply = apply(&cache, late, tick(), Some((&mut queue, &mut revision)));
+    assert_eq!(text(reply), KEY_NOT_FOUND);
+    assert_eq!((queue.len(), revision), before);
+    cuts.push(dump(&cache).await);
+
+    // Every merge that went through is recorded as the sketch it left.
+    let recorded = queue
+        .iter()
+        .filter(|delta| matches!(delta.request, BaseOperation::Insert(_)))
+        .count();
+    assert!(recorded >= 10, "{recorded}");
+
+    let keys = ["old", "from", "gone", "brief", "absent"];
+    let expected = keys.map(|key| sketch(&cache, key));
+    assert!(expected[0].is_some() && expected[1].is_some() && expected[2].is_some());
+    assert_eq!((&expected[3], &expected[4]), (&None, &None));
+    assert!(estimates(&cache, "gone", &["x"])[0] >= 100);
+    for (cut, full) in cuts.iter().enumerate() {
+        let restored = restore(full, &queue, cache.get_write_clock()).await;
+        let actual = keys.map(|key| sketch(&restored, key));
+        assert_eq!(actual, expected, "scan after operation {cut}");
+    }
+}
+
+#[test]
+fn cms_merge_is_never_observed_halfway() {
+    // The three items have the same count in the source, so they have the
+    // same count in the destination whenever no merge is halfway through its
+    // counters. A lease read runs beside the apply thread and must see the
+    // destination before a merge or after it: three equal estimates.
+    let cache = MyCache::new(2).unwrap();
+    ok(&cache, &["CMS.INITBYDIM", "d", "200", "5"]);
+    ok(&cache, &["CMS.INITBYDIM", "s", "200", "5"]);
+    let count = ["CMS.INCRBY", "s", "a", "1", "b", "1", "c", "1"];
+    assert_eq!(text(run(&cache, &count)), "*3\r\n:1\r\n:1\r\n:1\r\n");
+    ok(&cache, &["CMS.MERGE", "d", "1", "s"]);
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    let seen = estimates(&cache, "d", &["a", "b", "c", "a"]);
+                    assert!(seen.iter().all(|estimate| *estimate == seen[0]), "{seen:?}");
+                    assert!((1..=3_002).contains(&seen[0]), "{seen:?}");
+                    if finished {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // Two up and one down, so every counter also moves back. The second
+        // half runs in the snapshot `Start` phase, where a merge changes a
+        // copy and then publishes it.
+        let mut queue = Vec::new();
+        let mut revision = 0;
+        for step in 1..=6_000_u32 {
+            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let weight = if step % 2 == 1 { "2" } else { "-1" };
+            let merge = command(&["CMS.MERGE", "d", "2", "d", "s", "WEIGHTS", "1", weight]);
+            let reply = apply(&cache, merge, u64::from(step), snapshot);
+            assert_eq!(text(reply), "+OK\r\n", "{step}");
+        }
+        assert_eq!(queue.len(), 3_000);
+        done.store(true, Ordering::Release);
+    });
+
+    let pairs = [("a", 3_001), ("b", 3_001), ("c", 3_001)];
+    assert_eq!(
+        sketch(&cache, "d"),
+        Some((None, counted(200, 5, 4, &pairs)))
     );
 }

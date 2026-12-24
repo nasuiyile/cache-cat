@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub mod cms_incrby;
 pub mod cms_initbydim;
 pub mod cms_initbyprob;
+pub mod cms_merge;
 pub mod cms_query;
 
 /// The reply of a command that creates a sketch when the key holds a value.

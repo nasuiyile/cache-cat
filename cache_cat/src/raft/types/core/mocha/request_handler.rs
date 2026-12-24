@@ -289,6 +289,9 @@ pub fn do_request(
             RedisOperation::RedisTDigestMerge(param) => {
                 my_cache.execute_multi_read_compute(param, update)
             }
+            RedisOperation::RedisCmsMerge(param) => {
+                my_cache.execute_multi_read_compute(param, update)
+            }
             RedisOperation::RedisRename(param) => {
                 let _lock = if external {
                     Some(my_cache.read_lock.write())

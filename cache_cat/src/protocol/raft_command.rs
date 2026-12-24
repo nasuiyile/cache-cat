@@ -24,6 +24,7 @@ use crate::protocol::cf::cf_reserve::CfReserveCommand;
 use crate::protocol::cms::cms_incrby::CmsIncrByCommand;
 use crate::protocol::cms::cms_initbydim::CmsInitByDimCommand;
 use crate::protocol::cms::cms_initbyprob::CmsInitByProbCommand;
+use crate::protocol::cms::cms_merge::CmsMergeCommand;
 use crate::protocol::cms::cms_query::CmsQueryCommand;
 use crate::protocol::connection::echo::EchoCommand;
 use crate::protocol::connection::ping::PingCommand;
@@ -336,6 +337,7 @@ impl RaftCommandFactory {
         factory.register("CMS.INITBYPROB", CmsInitByProbCommand);
         factory.register("CMS.INCRBY", CmsIncrByCommand);
         factory.register("CMS.QUERY", CmsQueryCommand);
+        factory.register("CMS.MERGE", CmsMergeCommand);
         factory
     }
 

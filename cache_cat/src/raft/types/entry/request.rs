@@ -1,4 +1,5 @@
 use crate::protocol::bitmap::bitop::BitOpReq;
+use crate::protocol::cms::cms_merge::CmsMergeReq;
 use crate::protocol::geo::georadius::GeoRadiusStoreReq;
 use crate::protocol::geo::georadiusbymember::GeoRadiusByMemberStoreReq;
 use crate::protocol::key::rename::RenameParams;
@@ -99,6 +100,7 @@ pub enum RedisOperation {
     /// Boxed so that its three keys do not enlarge every other request.
     RedisGeoRadiusByMemberStore(Box<GeoRadiusByMemberStoreReq>),
     RedisTDigestMerge(TDigestMergeReq),
+    RedisCmsMerge(CmsMergeReq),
     /// Local MULTI placeholder; EXEC must resolve the script before replication.
     #[serde(skip)]
     RedisEvalSha {
@@ -271,6 +273,7 @@ impl fmt::Display for Request {
                     write!(f, "RedisTDigestMerge: {}", req)
                 }
                 RedisOperation::RedisPFMerge(req) => write!(f, "RedisPFMerge: {}", req),
+                RedisOperation::RedisCmsMerge(req) => write!(f, "RedisCmsMerge: {}", req),
                 RedisOperation::RedisEval(req) => write!(f, "RedisEval: {}", req),
                 RedisOperation::RedisExec(req) => write!(f, "RedisExec: {}", req),
                 RedisOperation::RedisRenameNx(req) => write!(f, "RedisRenameNx: {}", req),

@@ -34,10 +34,23 @@ pub trait MultiReadComputeCommand: Send + 'static {
     /// expected by `mutate_writes`.
     fn read_keys(&self) -> impl Iterator<Item = &Bytes>;
 
+    /// The position in `read_keys` of the key whose value `mutate_writes`
+    /// changes where it is and writes back, for a command that updates what
+    /// its destination holds instead of building a new value.
+    ///
+    /// During the snapshot `Start` phase the executor hands that entry a
+    /// private copy, as `execute_compute` does, so the value the scan may be
+    /// writing out stays as it is. At any other time the command works on the
+    /// live value and nothing is copied.
+    fn written_in_place(&self) -> Option<usize> {
+        None
+    }
+
     /// Compute the complete deterministic write set. The executor applies
     /// every returned operation in order and records those concrete
     /// operations during snapshotting. Do not mutate the input entries in
-    /// place. Return an empty write set on errors or when no change is needed.
+    /// place, other than the one `written_in_place` names. Return an empty
+    /// write set on errors or when no change is needed.
     fn mutate_writes(
         self,
         read_entries: Vec<Option<EntrySnapshot<MyValue>>>,
@@ -106,8 +119,16 @@ impl MyCache {
             Err(err) => return err,
             Ok(v) => &v.mocha,
         };
-        let read_entries: Vec<Option<EntrySnapshot<MyValue>>> =
+        let mut read_entries: Vec<Option<EntrySnapshot<MyValue>>> =
             cmd.read_keys().map(|key| cache.get_entry(key)).collect();
+        if matches!(update.update_type, UpdateType::Snapshot { .. })
+            && let Some(Some(entry)) = cmd
+                .written_in_place()
+                .and_then(|at| read_entries.get_mut(at))
+        {
+            // Keep mutable payloads owned by the concurrent full scan intact.
+            entry.value.data = entry.value.data.snapshot_clone();
+        }
         let (writes, return_value) = cmd.mutate_writes(read_entries, update.write_clock);
         self.execute_computed_writes(writes, update);
         return_value
