@@ -1,18 +1,17 @@
 //! GEO commands exercise the same parsing, Raft encoding, and snapshot replay
 //! boundaries as the sorted set that stores their index.
 
+use super::snapshot_support::SnapshotRun;
 use crate::error::ProtocolError;
 use crate::protocol::lua::eval::EvalParams;
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::protocol::transaction::{QueuedOperation, exec::ExecParams};
-use crate::raft::types::core::mocha::core::{MyCache, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request, read_request};
+use crate::raft::types::core::mocha::core::MyCache;
+use crate::raft::types::core::mocha::request_handler::read_request;
 use crate::raft::types::core::response_value::{Value, format_double};
 use crate::raft::types::core::value_object::ValueObject;
-use crate::raft::types::entry::base_operation::BaseOperation;
-use crate::raft::types::entry::request::{AtomicRequest, Operation, RedisOperation, Request};
+use crate::raft::types::entry::request::{Operation, RedisOperation};
 use bytes::Bytes;
-use std::io::Cursor;
 
 const PALERMO_HASH: &str = "sqc8b49rny0";
 const CATANIA_HASH: &str = "sqdtr74hyu0";
@@ -37,24 +36,9 @@ fn apply(
     cache: &MyCache,
     operation: Operation,
     clock: u64,
-    snapshot: Option<(&mut Vec<AtomicRequest>, &mut u64)>,
+    run: Option<&mut SnapshotRun<'_>>,
 ) -> Value {
-    // Scores and options must survive the actual Raft request encoding.
-    let request = Request::new(clock, 0, operation);
-    let request: Request = bincode2::deserialize(&bincode2::serialize(&request).unwrap()).unwrap();
-    let (clock, db_number) = request.split_u64();
-    let mut update_type = match snapshot {
-        Some((queue, revision)) => UpdateType::Snapshot { queue, revision },
-        None => UpdateType::None,
-    };
-    let mut update = Update {
-        effects: None,
-        waiters: None,
-        db_number,
-        write_clock: cache.set_write_clock(clock),
-        update_type: &mut update_type,
-    };
-    do_request(cache, request.operation, &mut update, true)
+    super::snapshot_support::apply(cache, operation, 0, clock, run)
 }
 
 /// Run one client command: reads take the lease-read path, writes the log.
@@ -650,42 +634,8 @@ fn geodist_runs_inside_exec_and_lua() {
     );
 }
 
-async fn dump(cache: &MyCache) -> Vec<u8> {
-    let mut bytes = Cursor::new(Vec::new());
-    cache.dump_cache_to_writer(&mut bytes).await.unwrap();
-    bytes.into_inner()
-}
-
-async fn restore(full: &[u8], queue: &[AtomicRequest], clock: u64) -> MyCache {
-    let cache = MyCache::new(2).unwrap();
-    cache.pause_expire_workers();
-    cache
-        .load_cache_from_reader(&mut Cursor::new(full))
-        .await
-        .unwrap();
-    let queue: Vec<AtomicRequest> =
-        bincode2::deserialize(&bincode2::serialize(queue).unwrap()).unwrap();
-    for delta in queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: delta.expected_revision,
-            revision: delta.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: delta.db_number,
-            write_clock: cache.set_write_clock(delta.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(&cache, delta.request, &mut update);
-    }
-    cache.set_write_clock(clock);
-    cache.resume_expire_workers();
-    cache
-}
-
 #[tokio::test]
-async fn geoadd_snapshot_cas_replays_every_scan_cut_with_ttl_and_recreation() {
+async fn geoadd_recovers_from_every_snapshot_cut_with_ttl_and_recreation() {
     let cache = MyCache::new(2).unwrap();
     apply(
         &cache,
@@ -724,38 +674,21 @@ async fn geoadd_snapshot_cas_replays_every_scan_cut_with_ttl_and_recreation() {
         command(&["ZREM", "kept", "Rome"]),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (step, operation) in operations.into_iter().enumerate() {
-        let reply = apply(
-            &cache,
-            operation,
-            step as u64 + 3,
-            Some((&mut queue, &mut revision)),
-        );
+        let reply = apply(&cache, operation, step as u64 + 3, Some(&mut run_snapshot));
         assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
-        cuts.push(dump(&cache).await);
     }
 
-    // Each GEOADD is recorded as itself, inside EXEC and Lua as well.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::GeoAdd(_)))
-        .count();
-    assert_eq!(recorded, 8);
-    assert_eq!(queue.len(), 10);
-
-    // A GEOADD that changes nothing leaves no record and takes no revision.
-    let before = (queue.len(), revision);
+    let before = run_snapshot.state();
     let reply = apply(
         &cache,
         command(&["GEOADD", "absent", "XX", "1", "1", "member"]),
         20,
-        Some((&mut queue, &mut revision)),
+        Some(&mut run_snapshot),
     );
     assert_eq!(reply.encode(), b":0\r\n");
-    assert_eq!((queue.len(), revision), before);
+    assert_eq!(run_snapshot.state(), before);
 
     let expected = ["kept", "fresh", "absent"].map(|key| index(&cache, key));
     let (ttl, kept) = expected[0].clone().unwrap();
@@ -776,8 +709,8 @@ async fn geoadd_snapshot_cas_replays_every_scan_cut_with_ttl_and_recreation() {
         Some((None, vec![(Bytes::from_static(b"origin"), 0)]))
     );
     assert_eq!(expected[2], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = ["kept", "fresh", "absent"].map(|key| index(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -1238,7 +1171,7 @@ fn georadius_runs_inside_exec_and_lua() {
 }
 
 #[tokio::test]
-async fn georadius_store_snapshot_cas_replays_every_scan_cut() {
+async fn georadius_store_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     apply(&cache, command(&SICILY), 1, None);
     apply(&cache, command(&["SET", "old", "text"]), 2, None);
@@ -1320,33 +1253,11 @@ async fn georadius_store_snapshot_cas_replays_every_scan_cut() {
         ]),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (step, operation) in operations.into_iter().enumerate() {
-        let reply = apply(
-            &cache,
-            operation,
-            step as u64 + 5,
-            Some((&mut queue, &mut revision)),
-        );
+        let reply = apply(&cache, operation, step as u64 + 5, Some(&mut run_snapshot));
         assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
-        cuts.push(dump(&cache).await);
     }
-
-    // A search is recorded as the write it computed, never as a search that
-    // a replay would run against a source that has changed since.
-    assert!(queue.iter().all(|delta| matches!(
-        delta.request,
-        BaseOperation::Insert(_) | BaseOperation::Del(_) | BaseOperation::GeoAdd(_)
-    )));
-    assert_eq!(
-        queue
-            .iter()
-            .filter(|delta| matches!(delta.request, BaseOperation::Insert(_)))
-            .count(),
-        6
-    );
 
     let keys = ["Sicily", "near", "dist", "copy", "old", "absent"];
     let expected = keys.map(|key| scores(&cache, key));
@@ -1376,8 +1287,8 @@ async fn georadius_store_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(expected[4], None);
     assert_eq!(expected[5], None);
 
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| scores(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -1847,7 +1758,7 @@ fn georadiusbymember_runs_inside_exec_and_lua() {
 }
 
 #[tokio::test]
-async fn georadiusbymember_store_snapshot_cas_replays_every_scan_cut() {
+async fn georadiusbymember_store_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     apply(&cache, command(&AGRIGENTO), 1, None);
     apply(&cache, command(&SICILY), 2, None);
@@ -1924,33 +1835,11 @@ async fn georadiusbymember_store_snapshot_cas_replays_every_scan_cut() {
         ]),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (step, operation) in operations.into_iter().enumerate() {
-        let reply = apply(
-            &cache,
-            operation,
-            step as u64 + 6,
-            Some((&mut queue, &mut revision)),
-        );
+        let reply = apply(&cache, operation, step as u64 + 6, Some(&mut run_snapshot));
         assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
-        cuts.push(dump(&cache).await);
     }
-
-    // Each search is recorded as the write it computed, so a replay looks
-    // neither the member nor its neighbours up again.
-    assert!(queue.iter().all(|delta| matches!(
-        delta.request,
-        BaseOperation::Insert(_) | BaseOperation::Del(_) | BaseOperation::GeoAdd(_)
-    )));
-    assert_eq!(
-        queue
-            .iter()
-            .filter(|delta| matches!(delta.request, BaseOperation::Insert(_)))
-            .count(),
-        6
-    );
 
     let keys = ["Sicily", "near", "dist", "copy", "old", "absent"];
     let expected = keys.map(|key| scores(&cache, key));
@@ -1981,8 +1870,8 @@ async fn georadiusbymember_store_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(expected[4], None);
     assert_eq!(expected[5], None);
 
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| scores(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }

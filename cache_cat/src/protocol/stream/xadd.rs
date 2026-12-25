@@ -141,8 +141,7 @@ impl ComputeCommand for XAddReq {
         write_clock: u64,
     ) -> (MochaOperation<MyValue>, Value) {
         let expire = entry.get_expire_policy();
-        let version = entry.value.version;
-        let ValueObject::Stream(mut stream) = entry.value.data else {
+        let ValueObject::Stream(stream) = entry.value.data else {
             return (MochaOperation::Abort, ProtocolError::WrongType.into());
         };
         //使用write_clock 确保所有节点确定性的执行。
@@ -162,10 +161,7 @@ impl ComputeCommand for XAddReq {
 
         (
             MochaOperation::Insert {
-                value: MyValue {
-                    version,
-                    data: ValueObject::Stream(stream),
-                },
+                value: MyValue::new(ValueObject::Stream(stream)),
                 expire,
             },
             Value::BulkString(Some(id.to_string().into())),

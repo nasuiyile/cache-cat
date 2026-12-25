@@ -1,4 +1,7 @@
 #[cfg(test)]
+mod snapshot_support;
+
+#[cfg(test)]
 mod multi_compute_tests;
 
 #[cfg(test)]

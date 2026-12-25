@@ -26,7 +26,7 @@ mod tests {
     fn create_mocha_without_worker() -> (Mocha<String, String>, Receiver<ExpireCommand<String>>) {
         let (expire_tx, expire_rx) = unbounded();
         let mocha = Mocha {
-            map: Arc::new(super::super::map::HashMap::new()),
+            map: Arc::new(super::super::Storage::new()),
             logic_clock: Arc::new(AtomicU64::new(0)),
             expire_tx,
         };
@@ -724,17 +724,122 @@ mod tests {
     }
 
     #[test]
-    fn test_entry_expiration_uses_one_u64() {
+    fn entry_contains_one_deadline_and_one_local_snapshot_marker() {
         use crate::raft::types::core::mocha::core::MyValue;
 
         assert_eq!(
             std::mem::size_of::<Entry<u64>>(),
-            2 * std::mem::size_of::<u64>()
+            3 * std::mem::size_of::<u64>()
         );
         assert_eq!(
-            std::mem::size_of::<EntrySnapshot<MyValue>>() - std::mem::size_of::<Entry<MyValue>>(),
-            std::mem::size_of::<u64>()
+            std::mem::size_of::<Entry<MyValue>>(),
+            std::mem::size_of::<MyValue>() + 2 * std::mem::size_of::<u64>()
         );
+    }
+
+    #[test]
+    fn snapshot_sees_physical_entries_and_unlink_preserves_the_marker() {
+        let (mocha, _rx) = create_mocha_without_worker();
+        let key = "new".to_string();
+        mocha.insert_entry_without_snapshot(
+            key.clone(),
+            "value".into(),
+            ExpirePolicy::Persistent,
+            17,
+        );
+        mocha.insert_absolute("old".into(), "expired".into(), 100);
+        mocha.logic_clock.store(100, Ordering::Release);
+        let mut physical = std::collections::BTreeMap::new();
+        let mut cursor = Default::default();
+        while mocha.snapshot_page(&mut cursor, 1, |key, entry| {
+            physical.insert(key.clone(), entry.captured.load(Ordering::Acquire));
+            true
+        }) {}
+        assert_eq!(physical["old"], 0);
+        assert_eq!(physical["new"], 17);
+        let entry = mocha
+            .get_for_update(&key, |_, entry| {
+                assert_eq!(entry.captured.load(Ordering::Acquire), 17);
+            })
+            .unwrap();
+        assert_eq!(entry.value, "value");
+        assert!(mocha.unlink(&key));
+        let mut visited = false;
+        mocha.visit_key(&key, |_, entry| {
+            visited = true;
+            assert_eq!(entry.captured.load(Ordering::Acquire), 17);
+            assert_eq!(entry.expire_at.get(), Some(100));
+        });
+        assert!(visited);
+    }
+
+    #[test]
+    fn snapshot_observes_every_lazy_expiration_path_but_not_read_clock_hiding() -> anyhow::Result<()>
+    {
+        let (mocha, _rx) = create_mocha_without_worker();
+        let (tx, rx) = unbounded();
+        let subscription = mocha.listen_for_expiry(Box::new(move |key, entry| {
+            assert!(tx.send((key.clone(), entry.value.clone())).is_ok());
+        }))?;
+        for key in [
+            "get", "read", "contains", "ttl", "policy", "update", "after",
+        ] {
+            mocha.insert_absolute(key.into(), key.into(), 100);
+        }
+        assert!(mocha.get_with_read_clock("read", Some(100)).is_none());
+        assert!(rx.is_empty());
+        assert_eq!(mocha.len(), 7);
+        mocha.logic_clock.store(100, Ordering::Release);
+        assert!(mocha.get_entry("get").is_none());
+        assert!(mocha.get_with_read_clock("read", None).is_none());
+        assert!(!mocha.contains_key("contains"));
+        assert_eq!(mocha.ttl_remaining(&"ttl".into()), None);
+        assert!(
+            mocha
+                .set_expire_policy(&"policy".into(), ExpirePolicy::Persistent)
+                .is_none()
+        );
+        let mut visited = false;
+        assert!(
+            mocha
+                .get_for_update(&"update".into(), |_, entry| {
+                    visited = true;
+                    assert_eq!(entry.value, "update");
+                })
+                .is_none()
+        );
+        assert!(visited);
+        assert_eq!(mocha.len(), 1);
+        drop(subscription);
+        assert!(mocha.get_entry("after").is_none());
+        for key in ["get", "read", "contains", "ttl", "policy", "update"] {
+            assert_eq!(rx.try_recv()?, (key.to_string(), key.to_string()));
+        }
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_expiry_listener_ignores_replaced_timer_deadlines() -> anyhow::Result<()> {
+        let (mocha, clock) = create_mocha_with_clock(0);
+        let (tx, rx) = unbounded();
+        let key = "key".to_string();
+        mocha.insert_absolute(key.clone(), "old".to_string(), 100);
+        mocha.insert_absolute(key, "live".to_string(), 200);
+        let subscription = mocha.listen_for_expiry(Box::new(move |_, entry| {
+            assert!(tx.send(entry.value.clone()).is_ok());
+        }))?;
+        clock.store(100, Ordering::Release);
+        mocha.active_expire_cycle_blocking();
+        assert!(rx.is_empty());
+        assert_eq!(mocha.len(), 1);
+        clock.store(200, Ordering::Release);
+        mocha.active_expire_cycle_blocking();
+        assert_eq!(rx.try_recv()?, "live");
+        assert!(rx.is_empty());
+        assert_eq!(mocha.len(), 0);
+        drop(subscription);
+        Ok(())
     }
 
     #[test]

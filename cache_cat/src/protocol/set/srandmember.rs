@@ -279,7 +279,6 @@ mod tests {
         }
         assert_eq!(set.lock().iter().cloned().collect::<Vec<_>>(), original);
         assert_eq!(left.expire_at, Some(100_000));
-        assert_eq!(left.value.version, 0);
     }
 
     #[test]

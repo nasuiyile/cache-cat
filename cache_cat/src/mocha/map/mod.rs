@@ -13,7 +13,7 @@
 //! Guards protect references and obsolete tables. An owned guard may cross
 //! await points; a local guard must remain on its originating thread. Dropping
 //! guards promptly permits reclamation. Neither iteration nor SCAN is an MVCC
-//! snapshot; the cache's existing revision/delta protocol provides snapshots.
+//! snapshot; the cache uses per-entry capture marks and a pre-write barrier.
 
 #![allow(dead_code, unstable_name_collisions)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -29,6 +29,7 @@ use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
 
+pub(crate) use raw::SnapshotCursor;
 use raw::utils::MapGuard;
 
 pub struct HashMap<K, V, S = RandomState> {
@@ -184,7 +185,18 @@ impl<K: Hash + Eq, V, S: BuildHasher, G: Guard> HashMapRef<'_, K, V, S, G> {
         self.map.raw.retain(keep, &self.guard)
     }
 
-    /// Ordinary, duplicate-free iteration used by snapshot serialization.
+    pub(crate) fn snapshot_page(
+        &self,
+        cursor: &mut SnapshotCursor,
+        count: usize,
+        visit: impl FnMut(&K, &V) -> bool,
+    ) -> bool {
+        self.map
+            .raw
+            .snapshot_page(cursor, count, visit, &self.guard)
+    }
+
+    /// Ordinary, duplicate-free iteration under a single guard.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.map.raw.iter(&self.guard)

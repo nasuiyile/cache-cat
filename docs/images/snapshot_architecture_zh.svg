@@ -1,0 +1,379 @@
+<svg xml:lang="zh-CN" font-family="&quot;Segoe UI&quot;, &quot;Microsoft YaHei&quot;, &quot;PingFang SC&quot;, &quot;Noto Sans CJK SC&quot;, sans-serif" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="ccsnap-title ccsnap-desc" viewBox="-20 -16 816 698" height="1047" width="1224" stroke-linecap="round" stroke-linejoin="round">
+  <title id="ccsnap-title">Cache-cat 的 Raft 起点快照</title>
+  <desc id="ccsnap-desc">在两批日志应用之间记录切点。Raft 写入、后台扫描和物理过期共同认领切点时存活的旧条目。各生产者分页序列化，按总占用优先允许 Raft 入队。独立文件线程按 FIFO 取页，写完归还配额。扫描结束后停止捕获、排空队列、同步文件并原子发布。恢复时重放切点之后的已提交日志。</desc>
+  <rect x="-20" y="-16" width="816" height="698" fill="#ffffff"/>
+  <g id="ccsnap-scene">
+    <text x="10" y="22" font-size="17" font-weight="600" fill="#1a1c1f" text-anchor="start">Cache-cat  ·  Raft 起点快照</text>
+    <text x="241" y="21" font-size="12.5" font-weight="500" fill="#565759" text-anchor="start" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">OpenRaft</text>
+    <path d="M307 17L329 17" stroke="#919293" fill="none" stroke-width="1.5"/>
+    <path transform="translate(329 17) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#919293" stroke-width="1.55"/>
+    <text x="339" y="21" font-size="12.5" font-weight="500" fill="#565759" text-anchor="start" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">SnapshotBuild</text>
+    <text x="465" y="21" font-size="12" font-weight="400" fill="#565759" text-anchor="start">本地构建与远端安装互斥</text>
+    <circle cx="15" cy="47" r="3.7" fill="#2c79c3" stroke="none" stroke-width="1"/>
+    <text x="26" y="51" font-size="14" font-weight="600" fill="#2c79c3" text-anchor="start" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">Start(capture)</text>
+    <path d="M146 47L304.056 47" stroke="#919293" fill="none" stroke-width="1.5"/>
+    <path transform="translate(304.056 47) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#919293" stroke-width="1.55"/>
+    <text x="12" y="72" font-size="13" font-weight="500" fill="#1a1c1f" text-anchor="start">在两批 apply 之间确定切点</text>
+    <text x="12" y="91" font-size="12" font-weight="400" fill="#565759" text-anchor="start">固定日志位置 L、写时钟 T 和成员配置</text>
+    <circle cx="318.056" cy="47" r="3.7" fill="#b46933" stroke="none" stroke-width="1"/>
+    <text x="329.056" y="51" font-size="14" font-weight="600" fill="#b46933" text-anchor="start" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">Tail</text>
+    <path d="M366.056 47L564.792 47" stroke="#919293" fill="none" stroke-width="1.5"/>
+    <path transform="translate(564.792 47) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#919293" stroke-width="1.55"/>
+    <text x="315.056" y="72" font-size="13" font-weight="500" fill="#1a1c1f" text-anchor="start">等待当前批次，注销监听</text>
+    <text x="315.056" y="91" font-size="12" font-weight="400" fill="#565759" text-anchor="start">锁外提交余页并关闭入队</text>
+    <circle cx="578.792" cy="47" r="3.7" fill="#318d88" stroke="none" stroke-width="1"/>
+    <text x="589.792" y="51" font-size="14" font-weight="600" fill="#318d88" text-anchor="start" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">End</text>
+    <text x="575.792" y="72" font-size="13" font-weight="500" fill="#1a1c1f" text-anchor="start">成功后交付硬链接</text>
+    <text x="575.792" y="91" font-size="12" font-weight="400" fill="#565759" text-anchor="start">写盘失败保留旧文件</text>
+    <path d="M10 108H766" stroke="#d1d2d2" fill="none" stroke-width="0.8"/>
+    <g transform="translate(44.282609 166) scale(1.054348)">
+      <title>串行 apply 在原地修改、覆盖或删除旧值之前调用 preserve。</title>
+      <g transform="matrix(1 .205 -.46 .715 -14.76 -13.4025)">
+        <path d="M0 38h47l2 3H2Z M47 0l2 3v38l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="47" height="38" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+      </g>
+      <g transform="matrix(1 .205 -.46 .715 -14.76 -18.4025)">
+        <path d="M0 38h47l2 3H2Z M47 0l2 3v38l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="47" height="38" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+      </g>
+      <g transform="matrix(1 .205 -.46 .715 -14.76 -23.4025)">
+        <path d="M0 38h47l2 3H2Z M47 0l2 3v38l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="47" height="38" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+        <rect x="5" y="5" width="5" height="5" fill="#919293" stroke="none" rx="0" stroke-width="1"/>
+        <rect x="14" y="5" width="24" height="5" fill="#d1d2d2" stroke="none" rx="0" stroke-width="1"/>
+        <rect x="5" y="15" width="5" height="5" fill="#b46933" stroke="none" rx="0" stroke-width="1"/>
+        <rect x="14" y="15" width="24" height="5" fill="#f8ba8d" stroke="none" rx="0" stroke-width="1"/>
+        <rect x="5" y="25" width="5" height="5" fill="#919293" stroke="none" rx="0" stroke-width="1"/>
+        <rect x="14" y="25" width="15" height="5" fill="#d1d2d2" stroke="none" rx="0" stroke-width="1"/>
+      </g>
+      <g transform="translate(19 3) rotate(39)">
+        <rect x="-3" y="-15" width="6" height="25" fill="#fce6d6" stroke="#b46933" rx="1.2" stroke-width="1.2"/>
+        <path d="M-3 -10h6M-3 10L0 16 3 10Z" stroke="#b46933" fill="#f8ba8d" stroke-width="1.2"/>
+      </g>
+    </g>
+    <text x="90.673913" y="162" font-size="14" font-weight="600" fill="#b46933" text-anchor="start">Raft 写入（前台）</text>
+    <text x="90.673913" y="182" font-size="12" font-weight="400" fill="#565759" text-anchor="start">修改前保存 · 1 页</text>
+    <path d="M220 166H240.915249q10 0 10 10V208.75q0 10 10 10H313.926696" stroke="#b46933" fill="none" stroke-width="1.5"/>
+    <path transform="translate(313.926696 218.75) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#b46933" stroke-width="1.55"/>
+    <g transform="translate(44.282609 243) scale(1.054348)">
+      <title>scan_snapshot 在阻塞线程分页扫描。表迁移时改用逻辑桶游标。</title>
+      <g transform="matrix(1 .205 -.46 .715 -13.42 -21.365)">
+        <path d="M0 46h48l2 3H2Z M48 0l2 3v46l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="48" height="46" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+        <rect x="4" y="4" width="8" height="7" fill="#ffffff" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="14.5" y="4" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="25" y="4" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="35.5" y="4" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="4" y="14" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="14.5" y="14" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="25" y="14" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="35.5" y="14" width="8" height="7" fill="#ffffff" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="4" y="24" width="8" height="7" fill="#9fd0ff" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="14.5" y="24" width="8" height="7" fill="#9fd0ff" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="25" y="24" width="8" height="7" fill="#9fd0ff" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="35.5" y="24" width="8" height="7" fill="#9fd0ff" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="4" y="34" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="14.5" y="34" width="8" height="7" fill="#ffffff" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="25" y="34" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <rect x="35.5" y="34" width="8" height="7" fill="#efefef" stroke="#d1d2d2" rx="0.5" stroke-width="0.7"/>
+        <path d="M0 20H48L48 32H0Z" stroke="#2c79c3" fill="none" stroke-width="1.2"/>
+        <path d="M-5 26H53" stroke="#2c79c3" fill="none" stroke-width="1.65"/>
+        <circle cx="-5" cy="26" r="2.3" fill="#2c79c3" stroke="none" stroke-width="1"/>
+        <circle cx="53" cy="26" r="2.3" fill="#2c79c3" stroke="none" stroke-width="1"/>
+      </g>
+    </g>
+    <text x="90.673913" y="239" font-size="14" font-weight="600" fill="#2c79c3" text-anchor="start">后台扫描</text>
+    <text x="90.673913" y="259" font-size="12" font-weight="400" fill="#565759" text-anchor="start">分页遍历 · 1 页</text>
+    <path d="M220 243L299.926696 243" stroke="#2c79c3" fill="none" stroke-width="1.5"/>
+    <path transform="translate(299.926696 243) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#2c79c3" stroke-width="1.55"/>
+    <g transform="translate(44.282609 320) scale(1.054348)">
+      <title>时间轮和惰删共享 8 路暂存页，每路 1 页。只有物理删除前才触发保护。</title>
+      <g transform="matrix(1 .205 -.46 .715 -14.58 -24.84)">
+        <circle cx="27" cy="30" r="26" fill="#efefef" stroke="#919293" stroke-width="1"/>
+        <circle cx="27" cy="27" r="26" fill="#ffffff" stroke="#919293" stroke-width="1"/>
+        <g transform="rotate(0 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#9fd0ff" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(30 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#9fd0ff" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(60 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#9fd0ff" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(90 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#9fd0ff" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(120 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(150 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(180 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(210 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(240 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(270 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(300 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <g transform="rotate(330 27 27)">
+          <rect x="24" y="4" width="6" height="7" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        </g>
+        <circle cx="27" cy="27" r="14" fill="#dceeff" stroke="#2c79c3" stroke-width="1"/>
+        <path d="M27 16v11l9 4" stroke="#2c79c3" fill="none" stroke-width="1.7"/>
+        <circle cx="27" cy="27" r="2.6" fill="#2c79c3" stroke="none" stroke-width="1"/>
+      </g>
+    </g>
+    <text x="90.673913" y="316" font-size="14" font-weight="600" fill="#2c79c3" text-anchor="start">过期与惰删</text>
+    <text x="90.673913" y="336" font-size="12" font-weight="400" fill="#565759" text-anchor="start">删除前 · 8 路各 1 页</text>
+    <path d="M220 320H240.915249q10 0 10 -10V277.25q0 -10 10 -10H299.926696" stroke="#2c79c3" fill="none" stroke-width="1.5"/>
+    <path transform="translate(299.926696 267.25) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#2c79c3" stroke-width="1.55"/>
+    <text x="382.568" y="149" font-size="15" font-weight="600" fill="#1a1c1f" text-anchor="middle">同一条目只保存一次</text>
+    <text x="382.568" y="170" font-size="12" font-weight="400" fill="#565759" text-anchor="middle" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">SnapshotCapture::claim</text>
+    <g transform="translate(382.568 243) scale(1.054348)">
+      <title>SnapshotCapture::claim 通过 CAS 认领。竞争者等待原条目安全交付，再继续执行。</title>
+      <g transform="matrix(1 .205 -.46 .715 -31.22 -41.2)">
+        <path d="M0 86h102l2 3H2Z M102 0l2 3v86l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="102" height="86" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+        <rect x="0" y="0" width="102" height="15" fill="#efefef" stroke="#919293" rx="0.5" stroke-width="0.9"/>
+        <circle cx="7" cy="7.5" r="1.55" fill="#919293" stroke="none" stroke-width="1"/>
+        <circle cx="13" cy="7.5" r="1.55" fill="#919293" stroke="none" stroke-width="1"/>
+        <circle cx="19" cy="7.5" r="1.55" fill="#919293" stroke="none" stroke-width="1"/>
+        <rect x="62" y="5" width="33" height="5" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        <rect x="5" y="20" width="92" height="13" fill="#ffffff" stroke="#d1d2d2" rx="1" stroke-width="0.85"/>
+        <rect x="9" y="24" width="13" height="5" fill="#919293" stroke="none" rx="1" stroke-width="1"/>
+        <rect x="32" y="24" width="26" height="5" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        <path d="M27 20v13M76 20v13" stroke="#d1d2d2" fill="none" stroke-width="0.8"/>
+        <circle cx="86" cy="26.5" r="2.9" fill="#dceeff" stroke="#919293" stroke-width="0.7"/>
+        <rect x="5" y="35.6" width="92" height="13" fill="#fce6d6" stroke="#b46933" rx="1" stroke-width="0.85"/>
+        <rect x="9" y="39.6" width="13" height="5" fill="#b46933" stroke="none" rx="1" stroke-width="1"/>
+        <rect x="32" y="39.6" width="37" height="5" fill="#f8ba8d" stroke="none" rx="1" stroke-width="1"/>
+        <path d="M27 35.6v13M76 35.6v13" stroke="#b46933" fill="none" stroke-width="0.8"/>
+        <circle cx="86" cy="42.1" r="2.9" fill="#b46933" stroke="#b46933" stroke-width="0.7"/>
+        <rect x="5" y="51.2" width="92" height="13" fill="#ffffff" stroke="#d1d2d2" rx="1" stroke-width="0.85"/>
+        <rect x="9" y="55.2" width="13" height="5" fill="#919293" stroke="none" rx="1" stroke-width="1"/>
+        <rect x="32" y="55.2" width="19" height="5" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        <path d="M27 51.2v13M76 51.2v13" stroke="#d1d2d2" fill="none" stroke-width="0.8"/>
+        <circle cx="86" cy="57.7" r="2.9" fill="#dceeff" stroke="#919293" stroke-width="0.7"/>
+        <rect x="5" y="66.8" width="92" height="13" fill="#ffffff" stroke="#d1d2d2" rx="1" stroke-width="0.85"/>
+        <rect x="9" y="70.8" width="13" height="5" fill="#919293" stroke="none" rx="1" stroke-width="1"/>
+        <rect x="32" y="70.8" width="32" height="5" fill="#d1d2d2" stroke="none" rx="1" stroke-width="1"/>
+        <path d="M27 66.8v13M76 66.8v13" stroke="#d1d2d2" fill="none" stroke-width="0.8"/>
+        <circle cx="86" cy="73.3" r="2.9" fill="#dceeff" stroke="#919293" stroke-width="0.7"/>
+      </g>
+      <g transform="translate(42 18) scale(1.02)">
+        <path d="M-8 0v-6a8 8 0 0 1 16 0v6" stroke="#ffffff" fill="none" stroke-width="5"/>
+        <path d="M-8 0v-6a8 8 0 0 1 16 0v6" stroke="#b46933" fill="none" stroke-width="2.1"/>
+        <rect x="-12" y="-1" width="24" height="19" fill="#fce6d6" stroke="#b46933" rx="3" stroke-width="1.4"/>
+        <circle cx="0" cy="6" r="2.3" fill="#b46933" stroke="none" stroke-width="1"/>
+        <path d="M0 6v5" stroke="#b46933" fill="none" stroke-width="2"/>
+      </g>
+    </g>
+    <text x="382.568" y="317" font-size="12" font-weight="500" fill="#565759" text-anchor="middle">首个认领者编码，竞争者等待</text>
+    <text x="382.568" y="336" font-size="12" font-weight="400" fill="#565759" text-anchor="middle">跳过新建、已保存或切点已过期的条目</text>
+    <path d="M466.426696 243L568.208087 243" stroke="#68696b" fill="none" stroke-width="1.5"/>
+    <path transform="translate(568.208087 243) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#68696b" stroke-width="1.55"/>
+    <text x="517.317391" y="232" font-size="12" font-weight="500" fill="#565759" text-anchor="middle">旧值</text>
+    <text x="645.632" y="149" font-size="15" font-weight="600" fill="#1a1c1f" text-anchor="middle">生产者分页序列化</text>
+    <text x="645.632" y="170" font-size="12" font-weight="400" fill="#565759" text-anchor="middle">大值预留连续文件区间</text>
+    <g transform="translate(645.632 243) scale(1.054348)">
+      <title>Page::record 对小记录就地回填长度。跨页时先计长，再按预留的文件偏移分块提交。</title>
+      <g transform="matrix(1 .205 -.46 .715 -28.29 -26.9575)">
+        <path d="M0 77h92l2 3H2Z M92 0l2 3v77l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="92" height="77" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+      </g>
+      <g transform="matrix(1 .205 -.46 .715 -28.29 -34.9575)">
+        <path d="M0 77h92l2 3H2Z M92 0l2 3v77l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="92" height="77" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+      </g>
+      <g transform="matrix(1 .205 -.46 .715 -28.29 -42.9575)">
+        <path d="M0 77h92l2 3H2Z M92 0l2 3v77l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="92" height="77" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+        <rect x="7" y="7" width="78" height="10" fill="#dceeff" stroke="none" rx="0" stroke-width="1"/>
+        <rect x="11" y="10" width="22" height="4" fill="#2c79c3" stroke="none" rx="0.8" stroke-width="1"/>
+        <path d="M7 23H85" stroke="#d1d2d2" fill="none" stroke-width="1"/>
+        <rect x="7" y="28" width="12" height="5" fill="#9fd0ff" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="22" y="28" width="32" height="5" fill="#d1d2d2" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="7" y="36.7" width="12" height="5" fill="#9fd0ff" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="22" y="36.7" width="23" height="5" fill="#d1d2d2" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="7" y="45.4" width="12" height="5" fill="#f8ba8d" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="22" y="45.4" width="38" height="5" fill="#d1d2d2" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="7" y="54.1" width="12" height="5" fill="#9fd0ff" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="22" y="54.1" width="20" height="5" fill="#d1d2d2" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="7" y="62.8" width="12" height="5" fill="#9fd0ff" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="22" y="62.8" width="17" height="5" fill="#d1d2d2" stroke="none" rx="0.6" stroke-width="1"/>
+        <rect x="66" y="28" width="19" height="40" fill="#fce6d6" stroke="#b46933" rx="1" stroke-width="0.75"/>
+        <path d="M66 38h19" stroke="#b46933" fill="none" stroke-width="0.9"/>
+        <path d="M66 48h19" stroke="#b46933" fill="none" stroke-width="0.9"/>
+        <path d="M66 58h19" stroke="#b46933" fill="none" stroke-width="0.9"/>
+      </g>
+    </g>
+    <path d="M645.632 302.663043L645.632 369.097826" stroke="#68696b" fill="none" stroke-width="1.5"/>
+    <path transform="translate(645.632 369.097826) rotate(90)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#68696b" stroke-width="1.55"/>
+    <text x="633.632" y="332" font-size="12" font-weight="500" fill="#565759" text-anchor="end">128 KiB / 页</text>
+    <text x="657.632" y="332" font-size="12" font-weight="500" fill="#565759" text-anchor="start">可交错提交</text>
+    <g transform="translate(645.632 418) scale(1.054348)">
+      <title>Output::submit 按已入队和正在写盘的总页数检查准入。扫描与过期使用后台配额。</title>
+      <g transform="matrix(1 .205 -.46 .715 -62.66 -36.315)">
+        <path d="M0 58h152l2 3H2Z M152 0l2 3v58l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="152" height="58" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+        <rect x="5" y="5" width="142" height="48" fill="#efefef" stroke="#d1d2d2" rx="1" stroke-width="0.75"/>
+        <rect x="8" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="12.28" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="16.56" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="20.84" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="25.12" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="29.4" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="33.68" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="37.96" y="14" width="3.05" height="29" fill="#9fd0ff" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="42.24" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="46.52" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="50.8" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="55.08" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="59.36" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="63.64" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="67.92" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="72.2" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="76.48" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="80.76" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="85.04" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="89.32" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="93.6" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="97.88" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="102.16" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="106.44" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="110.72" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="115" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="119.28" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="123.56" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="127.84" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="132.12" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="136.4" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <rect x="140.68" y="14" width="3.05" height="29" fill="#f8ba8d" stroke="none" rx="0.7" stroke-width="1"/>
+        <path d="M7 10H41M7 47H41" stroke="#2c79c3" fill="none" stroke-width="1.55"/>
+        <path d="M44 10H145M44 47H145" stroke="#b46933" fill="none" stroke-width="1.55"/>
+      </g>
+    </g>
+    <g transform="translate(382.568 418) scale(1.054348)">
+      <title>独立的 snapshot-writer 线程只依赖文件和队列，write_all 成功后才归还页与配额。</title>
+      <g transform="matrix(1 .205 -.46 .715 -29.68 -40.075)">
+        <path d="M0 84h98l2 3H2Z M98 0l2 3v84l-2 -3Z" stroke="#919293" fill="#efefef" stroke-width="0.95"/>
+        <rect x="0" y="0" width="98" height="84" fill="#ffffff" stroke="#919293" rx="1" stroke-width="0.95"/>
+        <rect x="4" y="4" width="90" height="76" fill="#efefef" stroke="#d1d2d2" rx="4" stroke-width="0.8"/>
+        <circle cx="9" cy="9" r="1.8" fill="#ffffff" stroke="#919293" stroke-width="0.9"/>
+        <circle cx="89" cy="9" r="1.8" fill="#ffffff" stroke="#919293" stroke-width="0.9"/>
+        <circle cx="9" cy="75" r="1.8" fill="#ffffff" stroke="#919293" stroke-width="0.9"/>
+        <circle cx="89" cy="75" r="1.8" fill="#ffffff" stroke="#919293" stroke-width="0.9"/>
+        <circle cx="43" cy="41" r="32" fill="#ffffff" stroke="#919293" stroke-width="1"/>
+        <circle cx="43" cy="41" r="26" fill="#dceeff" stroke="#2c79c3" stroke-width="0.9"/>
+        <circle cx="43" cy="41" r="15" fill="none" stroke="#9fd0ff" stroke-width="0.9"/>
+        <circle cx="43" cy="41" r="20" fill="none" stroke="#9fd0ff" stroke-width="0.9"/>
+        <circle cx="43" cy="41" r="9" fill="#ffffff" stroke="#2c79c3" stroke-width="1.1"/>
+        <circle cx="43" cy="41" r="3" fill="#2c79c3" stroke="none" stroke-width="1"/>
+        <path d="M49 53L78 56Q91 59 84 69Q79 76 72 70Z" stroke="#919293" fill="#ffffff" stroke-width="1.15"/>
+        <circle cx="78" cy="64" r="4" fill="#f8ba8d" stroke="#b46933" stroke-width="1"/>
+        <path d="M83 17v9m0 5v5" stroke="#318d88" fill="none" stroke-width="2.3"/>
+      </g>
+    </g>
+    <g transform="translate(123.384 418) scale(1.054348)">
+      <title>写入结束标记和元数据，回填 21 字节头，sync_all 后在同一目录原子替换 snapshot.bin。</title>
+      <g transform="matrix(1 .205 -.46 .715 -16.84 -40.68)">
+        <path d="M0 92H76l2 3H2Z M76 17l2 3v75l-2-3Z" stroke="#919293" fill="#efefef" stroke-width="0.9"/>
+        <path d="M0 0H59L76 17V92H0Z" stroke="#919293" fill="#ffffff" stroke-width="1"/>
+        <path d="M59 0V17H76Z" stroke="#919293" fill="#efefef" stroke-width="1"/>
+        <rect x="8" y="8" width="41" height="7" fill="#2c79c3" stroke="none" rx="1" stroke-width="1"/>
+        <rect x="8" y="24" width="11" height="5" fill="#9fd0ff" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="22" y="24" width="46" height="5" fill="#d1d2d2" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="8" y="32" width="11" height="5" fill="#f8ba8d" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="22" y="32" width="46" height="5" fill="#d1d2d2" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="8" y="40" width="11" height="5" fill="#9fd0ff" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="22" y="40" width="46" height="5" fill="#d1d2d2" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="8" y="48" width="11" height="5" fill="#9fd0ff" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="22" y="48" width="46" height="5" fill="#d1d2d2" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="8" y="56" width="11" height="5" fill="#f8ba8d" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="22" y="56" width="46" height="5" fill="#d1d2d2" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="8" y="64" width="11" height="5" fill="#9fd0ff" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="22" y="64" width="46" height="5" fill="#d1d2d2" stroke="none" rx="0.5" stroke-width="1"/>
+        <rect x="8" y="76" width="60" height="8" fill="#dff4f3" stroke="#318d88" rx="1" stroke-width="0.8"/>
+      </g>
+      <circle cx="30" cy="22" r="13" fill="#dff4f3" stroke="#318d88" stroke-width="1.25"/>
+      <path d="M24 22l4 4 8-9" stroke="#318d88" fill="none" stroke-width="2"/>
+    </g>
+    <path d="M547.066783 406L461.100609 406" stroke="#68696b" fill="none" stroke-width="1.5"/>
+    <path transform="translate(461.100609 406) rotate(180)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#68696b" stroke-width="1.55"/>
+    <text x="504.083696" y="395" font-size="12.5" font-weight="600" fill="#565759" text-anchor="middle" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">FIFO</text>
+    <path d="M461.100609 433L547.066783 433" stroke="#2c79c3" fill="none" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <path transform="translate(547.066783 433) rotate(0)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#2c79c3" stroke-width="1.55"/>
+    <text x="504.083696" y="453" font-size="12" font-weight="500" fill="#2c79c3" text-anchor="middle">归还配额</text>
+    <path d="M303.035391 418L191.318783 418" stroke="#68696b" fill="none" stroke-width="1.5"/>
+    <path transform="translate(191.318783 418) rotate(180)" d="M-6 -4 L0 0 -6 4" fill="none" stroke="#68696b" stroke-width="1.55"/>
+    <text x="247.177087" y="407" font-size="12" font-weight="500" fill="#565759" text-anchor="middle" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">sync_all</text>
+    <text x="247.177087" y="438" font-size="12" font-weight="500" fill="#565759" text-anchor="middle">原子替换</text>
+    <text x="645.632" y="490" font-size="15" font-weight="600" fill="#1a1c1f" text-anchor="middle">优先级 MPSC 队列</text>
+    <text x="645.632" y="512" font-size="12" font-weight="400" fill="#565759" text-anchor="middle">按排队与写盘的总页数准入</text>
+    <text x="645.632" y="533" font-size="12" font-weight="500" fill="#1a1c1f" text-anchor="middle"><tspan fill="#b46933">前台 &lt; 32 页</tspan><tspan fill="#919293">   /   </tspan><tspan fill="#2c79c3">后台 &lt; 8 页</tspan></text>
+    <text x="382.568" y="490" font-size="15" font-weight="600" fill="#1a1c1f" text-anchor="middle">独立写盘线程</text>
+    <text x="382.568" y="512" font-size="12" font-weight="400" fill="#565759" text-anchor="middle">按偏移写临时文件</text>
+    <text x="382.568" y="533" font-size="12" font-weight="400" fill="#565759" text-anchor="middle">write_all 成功后回收页</text>
+    <text x="123.384" y="490" font-size="15" font-weight="600" fill="#318d88" text-anchor="middle" font-family="ui-monospace, Consolas, SFMono-Regular, monospace">snapshot.bin  ·  v2</text>
+    <text x="123.384" y="512" font-size="12" font-weight="400" fill="#565759" text-anchor="middle">头部、记录和元数据</text>
+    <text x="123.384" y="533" font-size="12" font-weight="400" fill="#565759" text-anchor="middle">恢复后重放 L 之后的已提交日志</text>
+    <path d="M11 555H765" stroke="#d1d2d2" fill="none" stroke-width="0.8"/>
+    <text x="11" y="582" font-size="14" font-weight="600" fill="#1a1c1f" text-anchor="start">单轮编码页上限</text>
+    <text x="765" y="582" font-size="14" font-weight="600" fill="#1a1c1f" text-anchor="end">42 页  ·  5.25 MiB</text>
+    <rect x="11" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="29.007143" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="47.014286" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="65.021429" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="83.028571" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="101.035714" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="119.042857" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="137.05" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="155.057143" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="173.064286" y="595" width="15.707143" height="12" fill="#2c79c3" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="191.071429" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="209.078571" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="227.085714" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="245.092857" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="263.1" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="281.107143" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="299.114286" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="317.121429" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="335.128571" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="353.135714" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="371.142857" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="389.15" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="407.157143" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="425.164286" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="443.171429" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="461.178571" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="479.185714" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="497.192857" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="515.2" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="533.207143" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="551.214286" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="569.221429" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="587.228571" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="605.235714" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="623.242857" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="641.25" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="659.257143" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="677.264286" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="695.271429" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="713.278571" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="731.285714" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <rect x="749.292857" y="595" width="15.707143" height="12" fill="#9fd0ff" stroke="none" rx="1.6" stroke-width="1"/>
+    <text x="11" y="628" font-size="12.5" font-weight="500" fill="#2c79c3" text-anchor="start">入队前暂存 10 页  ·  1.25 MiB</text>
+    <text x="765" y="628" font-size="12.5" font-weight="500" fill="#565759" text-anchor="end">队列与写盘共 32 页  ·  4 MiB</text>
+    <text x="11" y="653" font-size="12" font-weight="400" fill="#565759" text-anchor="start">回收池共用以上配额，进程 RSS 另计。</text>
+    <text x="765" y="653" font-size="12" font-weight="400" fill="#565759" text-anchor="end">写入背压期间保持命令锁，扫描和写盘均不取命令锁。</text>
+  </g>
+</svg>

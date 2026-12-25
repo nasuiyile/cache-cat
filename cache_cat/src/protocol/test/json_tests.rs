@@ -6,15 +6,14 @@ use crate::protocol::lua::eval::EvalParams;
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::protocol::server::memory::usage::MemoryUsageParams;
 use crate::protocol::transaction::{QueuedOperation, exec::ExecParams};
-use crate::raft::types::core::mocha::core::{MyCache, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request, read_request};
+use crate::raft::types::core::mocha::core::MyCache;
+use crate::raft::types::core::mocha::request_handler::read_request;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::entry::base_operation::BaseOperation;
 use crate::raft::types::entry::read_operation::ReadOperation;
-use crate::raft::types::entry::request::{AtomicRequest, Operation, RedisOperation, Request};
+use crate::raft::types::entry::request::{Operation, RedisOperation};
 use bytes::Bytes;
 use serde_json::{Value as Json, json};
-use std::io::Cursor;
 
 fn parse(args: &[&str]) -> Result<Operation, ProtocolError> {
     let items = args
@@ -28,30 +27,7 @@ fn command(args: &[&str]) -> Operation {
     parse(args).unwrap_or_else(|error| panic!("{args:?}: {error}"))
 }
 
-fn apply(
-    cache: &MyCache,
-    operation: Operation,
-    db: u16,
-    clock: u64,
-    snapshot: Option<(&mut Vec<AtomicRequest>, &mut u64)>,
-) -> Value {
-    // JSON paths and documents must survive the actual Raft request encoding.
-    let request = Request::new(clock, db, operation);
-    let request: Request = bincode2::deserialize(&bincode2::serialize(&request).unwrap()).unwrap();
-    let (clock, db_number) = request.split_u64();
-    let mut update_type = match snapshot {
-        Some((queue, revision)) => UpdateType::Snapshot { queue, revision },
-        None => UpdateType::None,
-    };
-    let mut update = Update {
-        effects: None,
-        waiters: None,
-        db_number,
-        write_clock: cache.set_write_clock(clock),
-        update_type: &mut update_type,
-    };
-    do_request(cache, request.operation, &mut update, true)
-}
+use super::snapshot_support::{SnapshotRun, apply};
 
 fn run(cache: &MyCache, args: &[&str]) -> Value {
     match parse(args) {
@@ -104,24 +80,17 @@ async fn json_partial_depth_limited_updates_are_recorded_and_replayed() {
         "}".repeat(100),
     );
     assert_ok(run(&cache, &["JSON.SET", "doc", "$", &document]));
-    let snapshot = dump(&cache).await;
     let patch = format!("{}1{}", "[".repeat(60), "]".repeat(60));
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     let response = apply(
         &cache,
         command(&["JSON.SET", "doc", "$..x", &patch]),
         0,
         2_000,
-        Some((&mut queue, &mut revision)),
+        Some(&mut run_snapshot),
     );
     assert_null(response);
-    assert_eq!(
-        queue.len(),
-        1,
-        "a null reply can still contain successful writes"
-    );
-    let restored = restore(&snapshot, &queue, 2_000).await;
+    let restored = run_snapshot.recover_at(0).await;
     for database in [&cache, &restored] {
         assert_eq!(
             bulk(read(database, &["JSON.GET", "doc", ".shallow.x"], 2_000)),
@@ -633,7 +602,7 @@ async fn json_objkeys_preserves_field_order_after_snapshot_restore() {
         &["JSON.SET", "doc", "$", r#"{"z":0,"a":1,"m":2,"b":3}"#],
     ));
     assert_integer(run(&cache, &["JSON.DEL", "doc", "$.a"]), 1);
-    let restored = restore(&dump(&cache).await, &[], 1_000).await;
+    let restored = SnapshotRun::begin(&cache).restore_start().await;
     let expected = b"*3\r\n$1\r\nz\r\n$1\r\nb\r\n$1\r\nm\r\n";
     for cache in [&cache, &restored] {
         assert_eq!(
@@ -1334,18 +1303,10 @@ async fn json_fpha_precision_is_explicit_and_survives_snapshot_replay() {
         ("fp32", json!([f64::from(1.1f32), f64::from(2.2f32)])),
         ("fp64", json!([1.1, 2.2])),
     ];
-    let mut queue = Vec::new();
-    let mut revision = 0;
-    let empty = dump(&cache).await;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (format, expected) in &cases {
         let operation = command(&["JSON.SET", format, "$", "[1.1,2.2]", "fPhA", format]);
-        assert_ok(apply(
-            &cache,
-            operation,
-            0,
-            2_000,
-            Some((&mut queue, &mut revision)),
-        ));
+        assert_ok(apply(&cache, operation, 0, 2_000, Some(&mut run_snapshot)));
         // The whole typed array uses the shortest decimal representations that
         // round-trip through its stored precision. Selecting the elements
         // individually promotes them to JSON numbers with the exact values.
@@ -1364,10 +1325,8 @@ async fn json_fpha_precision_is_explicit_and_survives_snapshot_replay() {
             &["JSON.SET", "default", "$", "[1.1]", "FPHA", invalid],
         ));
     }
-    let full = dump(&cache).await;
-    // Test both a full-document restore and replay of the original FPHA request.
-    for snapshot in [&empty, &full] {
-        let restored = restore(snapshot, &queue, 2_000).await;
+    for cut in [0, run_snapshot.len()] {
+        let restored = run_snapshot.recover_at(cut).await;
         for (format, expected) in &cases {
             assert_eq!(
                 json_reply(read(&restored, &["JSON.GET", format], 2_000)),
@@ -1729,46 +1688,10 @@ fn json_del_and_hdel_run_inside_lua_and_exec() {
     assert_integer(run(&cache, &["EXISTS", "hash"]), 0);
 }
 
-async fn dump(cache: &MyCache) -> Vec<u8> {
-    let mut bytes = Cursor::new(Vec::new());
-    cache.dump_cache_to_writer(&mut bytes).await.unwrap();
-    bytes.into_inner()
-}
-
-async fn restore(full: &[u8], queue: &[AtomicRequest], clock: u64) -> MyCache {
-    let cache = MyCache::new(2).unwrap();
-    cache.pause_expire_workers();
-    cache
-        .load_cache_from_reader(&mut Cursor::new(full))
-        .await
-        .unwrap();
-    let queue: Vec<AtomicRequest> =
-        bincode2::deserialize(&bincode2::serialize(queue).unwrap()).unwrap();
-    for delta in queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: delta.expected_revision,
-            revision: delta.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: delta.db_number,
-            write_clock: cache.set_write_clock(delta.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(&cache, delta.request, &mut update);
-    }
-    cache.set_write_clock(clock);
-    cache.resume_expire_workers();
-    cache
-}
-
 #[tokio::test]
-async fn json_snapshot_cas_replays_every_scan_cut_with_ttl_and_recreation() {
+async fn json_recovers_from_every_snapshot_cut_with_ttl_and_recreation() {
     let cache = MyCache::new(2).unwrap();
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 40;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     let operations = [
         vec!["JSON.SET", "doc", "$", r#"{"n":1,"arr":[1,2,3]}"#],
         vec!["PEXPIRE", "doc", "10000"],
@@ -1792,17 +1715,15 @@ async fn json_snapshot_cas_replays_every_scan_cut_with_ttl_and_recreation() {
             command(args),
             1,
             1_000 + index as u64,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         );
         assert!(
             !matches!(response, Value::Error(_)),
             "{args:?}: {response:?}"
         );
-        cuts.push(dump(&cache).await);
     }
-    assert_eq!(queue.len(), 7, "GET and failed NX must not record writes");
-    for (index, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, 1_008).await;
+    for index in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(index).await;
         let response = apply(&restored, command(&["JSON.GET", "doc"]), 1, 1_008, None);
         assert_eq!(
             json_reply(response),
@@ -1814,13 +1735,12 @@ async fn json_snapshot_cas_replays_every_scan_cut_with_ttl_and_recreation() {
             .get_entry(b"doc".as_slice())
             .unwrap();
         assert_eq!(entry.expire_at, None);
-        assert_eq!(entry.value.version, revision);
         assert_null(read(&restored, &["JSON.GET", "doc"], 1_008));
     }
 }
 
 #[tokio::test]
-async fn json_snapshot_writes_do_not_mutate_a_value_held_by_the_full_scan() {
+async fn json_snapshot_preserves_the_original_document_across_write_and_noop() {
     let cache = MyCache::new(2).unwrap();
     assert_ok(run(
         &cache,
@@ -1836,31 +1756,30 @@ async fn json_snapshot_writes_do_not_mutate_a_value_held_by_the_full_scan() {
         .get_entry(b"doc".as_slice())
         .unwrap();
     let before = bincode2::serialize(&held).unwrap();
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     assert_ok(apply(
         &cache,
         command(&["JSON.SET", "doc", "$['a']['long field name'][1]", "false"]),
         0,
         2_000,
-        Some((&mut queue, &mut revision)),
+        Some(&mut run_snapshot),
     ));
-    assert_eq!(bincode2::serialize(&held).unwrap(), before);
     assert_eq!(
         json_reply(read(&cache, &["JSON.GET", "doc"], 2_000)),
         json!({"a":{"long field name":[1,false,3]}})
     );
-    let queue_len = queue.len();
-    let previous_revision = revision;
+    let after = run_snapshot.state();
     assert_null(apply(
         &cache,
         command(&["JSON.SET", "doc", "$", "{}", "NX"]),
         0,
         2_001,
-        Some((&mut queue, &mut revision)),
+        Some(&mut run_snapshot),
     ));
-    assert_eq!(queue.len(), queue_len);
-    assert_eq!(revision, previous_revision);
+    assert_eq!(run_snapshot.state(), after);
+    let original = run_snapshot.restore_start().await;
+    let doc = original.databases[0].mocha.get_entry(&b"doc"[..]).unwrap();
+    assert_eq!(bincode2::serialize(&doc).unwrap(), before);
 }
 
 #[tokio::test]
@@ -1879,8 +1798,7 @@ async fn json_exec_and_lua_remain_deterministic_after_snapshot_restore() {
         run(&original, &["PEXPIRE", "doc", "10000"]).encode(),
         b":1\r\n"
     );
-    let full = dump(&original).await;
-    let restored = restore(&full, &[], 1_000).await;
+    let restored = SnapshotRun::begin(&original).restore_start().await;
     // Replica-local read clocks must not affect the replicated Lua/EXEC reads.
     assert!(restored.get_and_update_read_clock() > 11_000);
     let exec = Operation::Redis(RedisOperation::RedisExec(ExecParams {
@@ -1930,9 +1848,7 @@ async fn json_numincrby_partial_writes_replay_once_and_keep_ttl() {
     let cache = MyCache::new(2).unwrap();
     assert_ok(run(&cache, &["JSON.SET", "doc", "$", "[1,1e308,3]"]));
     assert_integer(run(&cache, &["PEXPIRE", "doc", "5000"]), 1);
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (path, operand, wire) in [
         ("$[*]", "1e308", "-ERR result is not a number\r\n"),
         ("$[1]", "1e308", "-ERR result is not a number\r\n"),
@@ -1944,14 +1860,12 @@ async fn json_numincrby_partial_writes_replay_once_and_keep_ttl() {
             command(&["JSON.NUMINCRBY", "doc", path, operand]),
             0,
             2_000,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         );
         assert_eq!(response.encode(), wire.as_bytes());
-        cuts.push(dump(&cache).await);
     }
-    assert_eq!(queue.len(), 2);
-    for full in &cuts {
-        let restored = restore(full, &queue, 2_000).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         assert_eq!(
             json_reply(read(&restored, &["JSON.GET", "doc"], 5_999)),
             json!([1e308, 1e308, 5])
@@ -1965,9 +1879,7 @@ async fn json_strappend_snapshots_replay_repeated_matches_once_and_keep_ttl() {
     let cache = MyCache::new(2).unwrap();
     assert_ok(run(&cache, &["JSON.SET", "doc", "$", r#"["a",2,"猫"]"#]));
     assert_integer(run(&cache, &["PEXPIRE", "doc", "5000"]), 1);
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (path, suffix, wire) in [
         ("$[0,1,0]", r#""!""#, "*3\r\n:2\r\n$-1\r\n:3\r\n"),
         ("$[1]", "[", "*1\r\n$-1\r\n"),
@@ -1978,14 +1890,12 @@ async fn json_strappend_snapshots_replay_repeated_matches_once_and_keep_ttl() {
             command(&["JSON.STRAPPEND", "doc", path, suffix]),
             0,
             2_000,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         );
         assert_eq!(response.encode(), wire.as_bytes());
-        cuts.push(dump(&cache).await);
     }
-    assert_eq!(queue.len(), 2);
-    for full in &cuts {
-        let restored = restore(full, &queue, 2_000).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         assert_eq!(
             json_reply(read(&restored, &["JSON.GET", "doc"], 5_999)),
             json!(["a!!", 2, "猫é"])
@@ -2004,20 +1914,17 @@ async fn json_arrappend_replays_partial_depth_errors_once_and_keeps_ttl() {
     );
     assert_ok(run(&cache, &["JSON.SET", "doc", "$", &document]));
     assert_integer(run(&cache, &["PEXPIRE", "doc", "5000"]), 1);
-    let before = dump(&cache).await;
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     let reply = apply(
         &cache,
         command(&["JSON.ARRAPPEND", "doc", "$..a", "[]"]),
         0,
         2_000,
-        Some((&mut queue, &mut revision)),
+        Some(&mut run_snapshot),
     );
     assert_eq!(reply.encode(), b"-ERR recursion limit exceeded\r\n");
-    assert_eq!(queue.len(), 1);
-    for full in [before, dump(&cache).await] {
-        let restored = restore(&full, &queue, 2_000).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         assert_eq!(
             json_reply(read(&restored, &["JSON.GET", "doc", "$..a"], 5_999)),
             json!([[[]], []])
@@ -2027,11 +1934,9 @@ async fn json_arrappend_replays_partial_depth_errors_once_and_keeps_ttl() {
 }
 
 #[tokio::test]
-async fn json_del_snapshot_cas_replays_every_scan_cut() {
+async fn json_del_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     let operations = [
         vec![
             "JSON.SET",
@@ -2054,27 +1959,27 @@ async fn json_del_snapshot_cas_replays_every_scan_cut() {
             command(args),
             1,
             1_000 + index as u64,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         );
         assert!(
             !matches!(response, Value::Error(_)),
             "{args:?}: {response:?}"
         );
-        cuts.push(dump(&cache).await);
     }
-    assert_eq!(
-        queue.len(),
-        8,
-        "a deletion without a match records no write"
-    );
     // Replay must also reproduce the field order left by the removals.
-    let expected = bulk(apply(&cache, command(&["JSON.GET", "doc"]), 1, 1_009, None));
+    let expected = bulk(apply(
+        &cache,
+        command(&["JSON.GET", "doc"]),
+        1,
+        1_009,
+        Some(&mut run_snapshot),
+    ));
     assert_eq!(
         serde_json::from_slice::<Json>(&expected).unwrap(),
         json!({"b":[2,3],"c":{},"d":4})
     );
-    for (index, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, 1_009).await;
+    for index in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(index).await;
         let response = apply(&restored, command(&["JSON.GET", "doc"]), 1, 1_009, None);
         assert_eq!(bulk(response), expected, "scan cut {index}");
         let entry = restored.databases[1]

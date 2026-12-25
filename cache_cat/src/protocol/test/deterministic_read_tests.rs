@@ -1,5 +1,6 @@
 //! Replicated reads must remain deterministic after rebuilding hash tables.
 
+use super::snapshot_support;
 use crate::protocol::hash::{
     hdel::HDelReq, hgetall::HGetAllParams, hkeys::HKeysParams, hrandfield::HRandFieldParams,
     hset::HSetReq, hstrlen::HStrLenParams, hvals::HValsParams,
@@ -12,12 +13,8 @@ use crate::protocol::set::{
 };
 use crate::protocol::string::get::GetParams;
 use crate::protocol::transaction::{QueuedOperation, exec::ExecParams};
-use crate::raft::store::snapshot::snapshot_handler::{
-    dump_cache_to_path, get_snapshot_file_name, load_cache_from_path,
-};
-use crate::raft::store::statemachine::{RaftMetaData, SnapshotState};
 use crate::raft::types::core::mocha::core::{MyCache, MyValue, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request, read_request};
+use crate::raft::types::core::mocha::request_handler::{do_request, read_request};
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::structure::scan_map::ScanMap as HashMap;
 use crate::raft::types::core::structure::scan_set::ScanSet;
@@ -219,7 +216,7 @@ fn input_state(cache: &MyCache) -> Vec<Vec<u8>> {
     ["input:bag", "input:other", "input:hash"]
         .into_iter()
         .map(|key| {
-            // Serialization retains sequence, content, TTL and local revision,
+            // Serialization retains sequence, content and TTL,
             // while excluding each container's local hash seed and capacity.
             let entry = cache.databases[0].mocha.get_entry(key.as_bytes()).unwrap();
             bincode2::serialize(&entry).unwrap()
@@ -756,27 +753,9 @@ fn exec_reads_and_nested_lua_replay_identically_on_rebuilt_replicas() {
 }
 
 #[tokio::test]
-async fn dense_reads_survive_disk_snapshot_and_hash_cas_replay_without_reordering() {
+async fn dense_reads_survive_snapshot_and_raft_replay_without_reordering() {
     use crate::protocol::set::{sadd::SAddReq, srem::SRemReq};
-    use tokio::sync::Mutex as AsyncMutex;
-
-    let source = Arc::new(replica(false, false));
-    let full_view = Arc::new(MyCache::new(1).unwrap());
-    full_view.pause_expire_workers();
-    for key in [
-        b"input:bag".as_slice(),
-        b"input:other",
-        b"input:hash",
-        b"input:\0",
-        b"input:\x80",
-        b"input:\xff",
-        b"input:expired",
-    ] {
-        let entry = source.databases[0].mocha.get_entry(key).unwrap();
-        full_view.databases[0]
-            .mocha
-            .insert_snapshot(Bytes::copy_from_slice(key), entry);
-    }
+    let source = replica(false, false);
     let operations = [
         BaseOperation::HSet(HSetReq {
             key: "input:hash".into(),
@@ -803,82 +782,19 @@ async fn dense_reads_survive_disk_snapshot_and_hash_cas_replay_without_reorderin
             elements: vec![("\0".into(), "restored".into())],
         }),
     ];
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut snapshot = snapshot_support::SnapshotRun::begin(&source);
     for (index, operation) in operations.into_iter().enumerate() {
-        let mut update_type = UpdateType::Snapshot {
-            queue: &mut queue,
-            revision: &mut revision,
-        };
-        let mut update = Update {
-            db_number: 0,
-            write_clock: source.set_write_clock(4_000 + index as u64),
-            update_type: &mut update_type,
-            effects: None,
-            waiters: None,
-        };
-        let reply = base_request(&source, operation, &mut update);
+        let reply = snapshot_support::apply(
+            &source,
+            Operation::Base(operation),
+            0,
+            4_000 + index as u64,
+            Some(&mut snapshot),
+        );
         assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
-        if index == 0 {
-            // A valid concurrent full pass saw the hash after the first write,
-            // but the Set before its writes. The first hash CAS must be skipped.
-            let entry = source.databases[0]
-                .mocha
-                .get_entry(b"input:hash".as_slice())
-                .unwrap();
-            full_view.databases[0]
-                .mocha
-                .insert_snapshot("input:hash".into(), entry);
-        }
     }
-    assert_eq!(queue.len(), 5);
-    full_view.set_write_clock(source.get_write_clock());
-    let directory = tempfile::tempdir().unwrap();
-    dump_cache_to_path(
-        full_view,
-        directory.path(),
-        Arc::new(AsyncMutex::new(RaftMetaData {
-            snapshot_state: SnapshotState::Start,
-            snapshot_revision: revision,
-            last_applied_log_id: None,
-            last_membership: Default::default(),
-        })),
-        Arc::new(AsyncMutex::new(queue)),
-    )
-    .await
-    .unwrap();
-    let restored = Arc::new(MyCache::new(1).unwrap());
-    restored.pause_expire_workers();
-    let (_, queue, clock, _) = load_cache_from_path(
-        restored.clone(),
-        directory
-            .path()
-            .join("snapshot")
-            .join(get_snapshot_file_name()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    for (index, delta) in queue.into_iter().enumerate() {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: delta.expected_revision,
-            revision: delta.version,
-        };
-        let mut update = Update {
-            db_number: delta.db_number,
-            write_clock: restored.set_write_clock(delta.write_clock),
-            update_type: &mut update_type,
-            effects: None,
-            waiters: None,
-        };
-        let reply = base_request(&restored, delta.request, &mut update);
-        if index == 0 {
-            assert!(matches!(reply, Value::Null));
-        } else {
-            assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
-        }
-    }
-    restored.set_write_clock(clock);
+    let clock = source.get_write_clock();
+    let restored = snapshot.recover_at(0).await;
     assert_eq!(input_state(&source), input_state(&restored));
     for read in [
         ReadOperation::SMembers(SMembersParams {

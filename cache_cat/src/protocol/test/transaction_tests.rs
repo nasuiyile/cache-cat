@@ -4,7 +4,6 @@
 //! command dispatch path as a client connection. Successful EXEC tests use a
 //! single-node Raft cluster without starting an external transport.
 
-use super::*;
 use crate::cfg::config::Config;
 use crate::node::parsed_config::ParsedConfig;
 use crate::node::raft_node::RaftNode;
@@ -14,7 +13,7 @@ use crate::protocol::string::set::SetParams;
 use crate::protocol::transaction::QueuedOperation;
 use crate::raft::network::redis_server::{RedisServer, RespCodec};
 use crate::raft::types::core::mocha::core::{MyCache, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request};
+use crate::raft::types::core::mocha::request_handler::do_request;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::entry::base_operation::BaseOperation;
 use crate::raft::types::entry::request::{Operation, RedisOperation};
@@ -636,22 +635,10 @@ async fn select_wrong_arity_aborts_exec_without_switching_database() {
     node.app.cluster.shutdown().await.unwrap();
 }
 
-#[test]
-fn select_in_exec_records_each_write_database_for_snapshot_replay() {
+#[tokio::test]
+async fn select_in_exec_replays_each_database_after_the_snapshot() {
     let cache = MyCache::new(2).unwrap();
-    let mut queue = Vec::new();
-    let mut revision = 0;
-    let mut update_type = UpdateType::Snapshot {
-        queue: &mut queue,
-        revision: &mut revision,
-    };
-    let mut update = Update {
-        effects: None,
-        waiters: None,
-        db_number: 0,
-        write_clock: 1,
-        update_type: &mut update_type,
-    };
+    let mut snapshot = super::snapshot_support::SnapshotRun::begin(&cache);
     let operations = vec![
         QueuedOperation::new(
             0,
@@ -668,41 +655,22 @@ fn select_in_exec_records_each_write_database_for_snapshot_replay() {
             Operation::Redis(RedisOperation::RedisSet(SetParams::new("k", "zero"))),
         ),
     ];
-    let response = do_request(
+    let response = super::snapshot_support::apply(
         &cache,
         Operation::Redis(RedisOperation::RedisExec(
             crate::protocol::transaction::exec::ExecParams { operations },
         )),
-        &mut update,
-        true,
+        0,
+        1,
+        Some(&mut snapshot),
     );
     assert_eq!(
         response.encode(),
         b"*5\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"
     );
-    assert_eq!(
-        queue.iter().map(|item| item.db_number).collect::<Vec<_>>(),
-        vec![0, 1, 0]
-    );
-
-    let restored = MyCache::new(2).unwrap();
-    let bytes = bincode2::serialize(&queue).unwrap();
-    let queue: Vec<crate::raft::types::entry::request::AtomicRequest> =
-        bincode2::deserialize(&bytes).unwrap();
-    for atomic in queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: atomic.expected_revision,
-            revision: atomic.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: atomic.db_number,
-            write_clock: restored.set_write_clock(atomic.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(&restored, atomic.request, &mut update);
-    }
+    let start = snapshot.restore_start().await;
+    assert!(start.databases.iter().all(|db| db.mocha.len() == 0));
+    let restored = snapshot.recover_at(0).await;
     for (db_number, expected) in [(0, b"zero".as_slice()), (1, b"one".as_slice())] {
         let entry = restored.databases[db_number]
             .mocha
@@ -1162,15 +1130,11 @@ async fn ping_and_echo_are_replied_to_by_exec_in_queue_order() {
 }
 
 #[test]
-fn ping_and_echo_are_read_only_in_lua() {
-    let cache = MyCache::new(1).unwrap();
-    let mut queue = Vec::new();
-    let mut revision = 7;
+fn ping_and_echo_are_read_only_in_lua() -> anyhow::Result<()> {
+    let cache = MyCache::new(1)?;
+    let build = cache.begin_snapshot()?;
     let reply = {
-        let mut update_type = UpdateType::Snapshot {
-            queue: &mut queue,
-            revision: &mut revision,
-        };
+        let mut update_type = UpdateType::Snapshot(build.capture());
         let mut update = Update {
             effects: None,
             waiters: None,
@@ -1199,9 +1163,8 @@ fn ping_and_echo_are_read_only_in_lua() {
         reply.encode(),
         b"*5\r\n+PONG\r\n$5\r\nhello\r\n$5\r\nhello\r\n:1\r\n:1\r\n"
     );
-    // A script of reads records no snapshot delta and takes no revision.
-    assert!(queue.is_empty());
-    assert_eq!(revision, 7);
+    assert_eq!(cache.databases[0].mocha.len(), 0);
+    Ok(())
 }
 
 #[test]

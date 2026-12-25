@@ -27,7 +27,7 @@ mod tests {
     use crate::protocol::transaction::exec::ExecParams;
     use crate::raft::types::core::mocha::cas::{ComputeCommand, MultiReadComputeCommand};
     use crate::raft::types::core::mocha::core::{MyCache, MyValue, Update, UpdateType};
-    use crate::raft::types::core::mocha::request_handler::{base_request, do_request};
+    use crate::raft::types::core::mocha::request_handler::do_request;
     use crate::raft::types::core::response_value::Value;
     use crate::raft::types::core::value_object::ValueObject;
     use crate::raft::types::entry::base_operation::BaseOperation;
@@ -36,17 +36,21 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    fn completes_without_deadlock(check: impl FnOnce() + Send + 'static) {
+    fn completes_without_deadlock(
+        check: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<()> {
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            check();
+            let result = check();
             let _ = tx.send(());
+            result
         });
         // The request is synchronous: an async timeout cannot interrupt a
         // thread that is blocked while reacquiring the parking_lot write lock.
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("FLUSH must complete without reacquiring an outer write lock");
-        worker.join().unwrap();
+        rx.recv_timeout(Duration::from_secs(5))?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("FLUSH test worker panicked"))?
     }
 
     fn command(parts: &[&str]) -> Operation {
@@ -89,8 +93,19 @@ mod tests {
         );
     }
 
+    fn apply(cache: &MyCache, op: Operation, update_type: UpdateType<'_>) -> Value {
+        let mut update = Update {
+            effects: None,
+            waiters: None,
+            db_number: 1,
+            write_clock: 1,
+            update_type: &update_type,
+        };
+        do_request(cache, op, &mut update, true)
+    }
+
     #[test]
-    fn flush_in_lua_and_exec_reuses_the_outer_write_lock() {
+    fn flush_in_lua_and_exec_reuses_the_outer_write_lock() -> anyhow::Result<()> {
         completes_without_deadlock(|| {
             let mut cases = Vec::new();
             for call in ["call", "pcall"] {
@@ -129,60 +144,38 @@ mod tests {
             }
             for (operation, all, expected) in cases {
                 let cache = seeded_cache();
-                let mut update_type = UpdateType::None;
-                let mut update = Update {
-                    effects: None,
-                    waiters: None,
-                    db_number: 1,
-                    write_clock: 1,
-                    update_type: &mut update_type,
-                };
-                let reply = do_request(&cache, operation, &mut update, true);
+                let reply = apply(&cache, operation, UpdateType::None);
                 assert_eq!(reply.encode(), expected.as_bytes());
                 assert_flush_scope(&cache, all);
-                let reply = do_request(&cache, command(&["GET", "after"]), &mut update, true);
+                let reply = apply(&cache, command(&["GET", "after"]), UpdateType::None);
                 assert_eq!(reply.encode(), b"$3\r\nnew\r\n");
             }
-        });
+            Ok(())
+        })
     }
 
     #[test]
-    fn flush_standalone_and_snapshot_replay_preserve_database_scope() {
+    fn flush_standalone_and_during_snapshot_preserve_database_scope() -> anyhow::Result<()> {
         completes_without_deadlock(|| {
             for all in [false, true] {
-                for replay in [false, true] {
+                for snapshotting in [false, true] {
                     let cache = seeded_cache();
-                    let mut update_type = if replay {
-                        UpdateType::CAS {
-                            expected_revision: crate::utils::OptionalU64::NONE,
-                            revision: 1,
-                        }
-                    } else {
-                        UpdateType::None
-                    };
-                    let mut update = Update {
-                        effects: None,
-                        waiters: None,
-                        db_number: 1,
-                        write_clock: 1,
-                        update_type: &mut update_type,
-                    };
-                    let reply = if replay {
-                        base_request(&cache, flush(all), &mut update)
-                    } else {
-                        do_request(&cache, Operation::Base(flush(all)), &mut update, true)
-                    };
+                    let build = snapshotting.then(|| cache.begin_snapshot()).transpose()?;
+                    let update_type = build
+                        .as_ref()
+                        .map_or(UpdateType::None, |b| UpdateType::Snapshot(b.capture()));
+                    let reply = apply(&cache, Operation::Base(flush(all)), update_type);
                     assert_eq!(reply.encode(), b"+OK\r\n");
                     assert_flush_scope(&cache, all);
-                    *update.update_type = UpdateType::None;
-                    let reply =
-                        do_request(&cache, command(&["SET", "after", "new"]), &mut update, true);
+                    drop(build);
+                    let reply = apply(&cache, command(&["SET", "after", "new"]), UpdateType::None);
                     assert_eq!(reply.encode(), b"+OK\r\n");
-                    let reply = do_request(&cache, command(&["GET", "after"]), &mut update, true);
+                    let reply = apply(&cache, command(&["GET", "after"]), UpdateType::None);
                     assert_eq!(reply.encode(), b"$3\r\nnew\r\n");
                 }
             }
-        });
+            Ok(())
+        })
     }
 
     #[test]

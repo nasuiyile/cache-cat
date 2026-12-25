@@ -299,7 +299,7 @@ impl JsonPath {
                 {
                     // Redis applies valid matches even when another match would
                     // exceed the depth limit. The command returns null, but its
-                    // successful writes must still enter the snapshot delta.
+                    // successful writes must still survive Raft replay.
                     complete = false;
                     continue;
                 }
@@ -570,9 +570,10 @@ fn walk<'a>(
     };
     let ControlFlow::Continue(()) = match first {
         Segment::Recursive(inner) => {
-            let ControlFlow::Continue(()) = apply_segment(value, inner, root, &mut |child, edge| {
-                descend(child, edge, rest)
-            });
+            let ControlFlow::Continue(()) =
+                apply_segment(value, inner, root, &mut |child, edge| {
+                    descend(child, edge, rest)
+                });
             children(value, |child, edge| descend(child, edge, segments))
         }
         _ => apply_segment(value, first, root, &mut |child, edge| {

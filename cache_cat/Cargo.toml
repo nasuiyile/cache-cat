@@ -55,10 +55,10 @@ half = "2"
 bson = "2.11"
 blart = "0.5.0"
 libm = "0.2.16"
+tempfile = "3.27.0"
 [dev-dependencies]
 papaya = "0.2.4"
 anyhow = "1.0.102"
-tempfile = "3.27.0"
 tokio = { version = "1.50.0", features = ["test-util"] }
 
 

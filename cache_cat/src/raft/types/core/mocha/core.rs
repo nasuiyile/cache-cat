@@ -1,3 +1,4 @@
+use super::snapshot::SnapshotCapture;
 use crate::error::ProtocolError;
 use crate::mocha::Mocha;
 use crate::protocol::common::lua_env::LuaEnv;
@@ -7,8 +8,7 @@ use crate::raft::application::blocking_keys::{
 };
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::value_object::ValueObject;
-use crate::raft::types::entry::request::AtomicRequest;
-use crate::utils::{OptionalU64, now_ms};
+use crate::utils::now_ms;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -21,17 +21,12 @@ use tokio::sync::Mutex;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MyValue {
-    /// Snapshot-only revision. Ordinary writes use 0; Start writes get unique revisions.
-    pub version: u64,
     pub data: ValueObject,
 }
 
 impl MyValue {
     pub fn new(value: ValueObject) -> Self {
-        Self {
-            version: 0,
-            data: value,
-        }
+        Self { data: value }
     }
 }
 
@@ -90,14 +85,6 @@ impl WriteState {
         self.prepare_registration()?;
         self.blocking_keys.register_with(keys, deadline, params)
     }
-}
-
-/// Allocate through the exclusive borrow held by the state machine's existing
-/// metadata guard. The high watermark survives batches and snapshot failures.
-pub(crate) fn next_snapshot_revision(revision: &mut u64) -> u64 {
-    assert!(*revision < u64::MAX - 1, "snapshot revision exhausted");
-    *revision += 1;
-    *revision
 }
 
 impl MyCache {
@@ -283,25 +270,16 @@ impl ApplyEffects {
 pub struct Update<'a> {
     pub db_number: u16,
     pub write_clock: u64,
-    pub update_type: &'a mut UpdateType<'a>,
-    /// Borrowed only by serial command execution; snapshot replay uses None.
+    pub update_type: &'a UpdateType<'a>,
+    /// Borrowed only by serial command execution; internal executions can omit it.
     /// The owner already holds write_lock, so these effects need no own lock.
     pub effects: Option<&'a mut ApplyEffects>,
-    /// Borrowed from the existing write guard; absent during snapshot replay.
+    /// Borrowed from the existing write guard; absent outside live apply.
     pub waiters: Option<&'a mut WriteState>,
 }
 
 pub enum UpdateType<'a> {
-    //正常运行
     None,
-    //进行快照
-    Snapshot {
-        queue: &'a mut Vec<AtomicRequest>,
-        revision: &'a mut u64,
-    },
-    //还原操作
-    CAS {
-        expected_revision: OptionalU64,
-        revision: u64,
-    },
+    /// The state machine holds the same capture for the entire apply batch.
+    Snapshot(&'a SnapshotCapture),
 }

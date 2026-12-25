@@ -5,15 +5,13 @@ use self::map::{Compute, Equivalent, HashMap, LocalGuard, Operation};
 use crate::utils::glob::GlobMatcher;
 use crate::utils::{OptionalU64, now_ms};
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::hash::Hash;
-use std::io::SeekFrom;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use tokio::io;
-use tokio::io::{AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 const WHEEL_BITS: usize = 8;
 const WHEEL_SIZE: usize = 1 << WHEEL_BITS;
@@ -43,10 +41,24 @@ impl<V> EntrySnapshot<V> {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Entry<V> {
-    value: V,
-    expire_at: OptionalU64,
+#[derive(Debug)]
+pub(crate) struct Entry<V> {
+    pub(crate) value: V,
+    pub(crate) expire_at: OptionalU64,
+    /// Local generation that has already claimed this entry. Not persisted.
+    pub(crate) captured: AtomicU64,
+}
+
+impl<V: Clone> Clone for Entry<V> {
+    fn clone(&self) -> Self {
+        // UNLINK replaces the entry with one carrying an immediate deadline.
+        // Its delayed physical removal must not capture the value again.
+        Self {
+            value: self.value.clone(),
+            expire_at: self.expire_at,
+            captured: AtomicU64::new(self.captured.load(Ordering::Acquire)),
+        }
+    }
 }
 
 impl<V> Entry<V> {
@@ -227,13 +239,89 @@ impl<K> HierarchicalTimeWheel<K> {
     }
 }
 
+type ExpiryListener<K, V> = Box<dyn Fn(&K, &Entry<V>) + Send + Sync>;
+
+/// Expiration is performed by readers and a separate timer worker. Both must
+/// protect the old entry when a snapshot is active, before it becomes unreachable.
+struct Storage<K, V> {
+    entries: HashMap<K, Entry<V>>,
+    listening: AtomicBool,
+    listener: RwLock<Option<ExpiryListener<K, V>>>,
+}
+
+/// Removing a subscription joins callbacks that already hold the read guard.
+/// A cancelled snapshot must not leave its queue installed in the timer worker.
+#[derive(Debug)]
+pub(crate) struct ExpirySubscription<K, V>(Arc<Storage<K, V>>);
+
+impl<K, V> Drop for ExpirySubscription<K, V> {
+    fn drop(&mut self) {
+        let mut slot = self.0.listener.write();
+        self.0.listening.store(false, Ordering::Release);
+        slot.take();
+    }
+}
+
+impl<K, V> Storage<K, V> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            listening: AtomicBool::new(false),
+            listener: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn before_expiry(&self, key: &K, entry: &Entry<V>) {
+        // This check is reached only when an entry really is due. Holding the
+        // read guard through the callback lets deregistration drain callbacks.
+        if self.listening.load(Ordering::Acquire)
+            && let Some(listener) = self.listener.read().as_ref()
+        {
+            listener(key, entry);
+        }
+    }
+
+    #[inline]
+    fn expire_if_current(
+        &self,
+        current: Option<(&K, &Entry<V>)>,
+        deadline: u64,
+        now: u64,
+    ) -> Operation<Entry<V>, ()> {
+        match current {
+            Some((key, entry)) if entry.expire_at.get() == Some(deadline) && now >= deadline => {
+                // A retry of compute may present the same entry. The snapshot
+                // listener claims its generation atomically, making this safe.
+                self.before_expiry(key, entry);
+                Operation::Remove
+            }
+            _ => Operation::Abort(()),
+        }
+    }
+}
+
+impl<K, V> std::ops::Deref for Storage<K, V> {
+    type Target = HashMap<K, Entry<V>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<K, V> std::fmt::Debug for Storage<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.entries.fmt(f)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Mocha<K, V>
 where
     K: Clone + Eq + Hash + Ord + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    map: Arc<HashMap<K, Entry<V>>>,
+    map: Arc<Storage<K, V>>,
     logic_clock: Arc<AtomicU64>,
     expire_tx: Sender<ExpireCommand<K>>,
 }
@@ -245,7 +333,7 @@ where
 {
     pub fn new(logic_clock: Arc<AtomicU64>) -> Self {
         let (expire_tx, expire_rx) = unbounded();
-        let map = Arc::new(HashMap::new());
+        let map = Arc::new(Storage::new());
 
         Self::spawn_active_expirer(map.clone(), logic_clock.clone(), expire_rx);
 
@@ -257,7 +345,7 @@ where
     }
 
     fn now_logical(&self) -> u64 {
-        self.logic_clock.load(Ordering::Relaxed)
+        self.logic_clock.load(Ordering::Acquire)
     }
 
     #[inline(always)]
@@ -281,6 +369,7 @@ where
         Entry {
             value,
             expire_at: self.resolve_expire_at(policy),
+            captured: AtomicU64::new(0),
         }
     }
 
@@ -302,8 +391,16 @@ where
     /// Insert an entry when the caller does not need a value snapshot back.
     /// State-machine writes use this path because cloning a large payload only
     /// to discard the returned snapshot adds avoidable work to every write.
-    pub(crate) fn insert_entry_without_snapshot(&self, key: K, value: V, policy: ExpirePolicy) {
-        self.insert_new_entry(key, self.make_entry(value, policy));
+    pub(crate) fn insert_entry_without_snapshot(
+        &self,
+        key: K,
+        value: V,
+        policy: ExpirePolicy,
+        epoch: u64,
+    ) {
+        let mut entry = self.make_entry(value, policy);
+        *entry.captured.get_mut() = epoch;
+        self.insert_new_entry(key, entry);
     }
 
     fn insert_new_entry(&self, key: K, new_entry: Entry<V>) {
@@ -318,27 +415,20 @@ where
     }
 
     fn remove_expired_if_current_from(
-        map: &HashMap<K, Entry<V>>,
+        map: &Storage<K, V>,
         logic_clock: &AtomicU64,
         key: K,
         expire_at: u64,
     ) -> bool {
-        let now = logic_clock.load(Ordering::Relaxed);
+        let now = logic_clock.load(Ordering::Acquire);
         let mg = map.pin();
         matches!(
-            mg.compute(key, |entry| match entry {
-                Some((_, entry))
-                    if entry.expire_at.get() == Some(expire_at) && now >= expire_at =>
-                {
-                    Operation::Remove
-                }
-                _ => Operation::Abort(()),
-            }),
+            mg.compute(key, |entry| map.expire_if_current(entry, expire_at, now)),
             Compute::Removed(_, _)
         )
     }
 
-    fn has_expired_if_current_from(map: &HashMap<K, Entry<V>>, key: &K, expire_at: u64) -> bool {
+    fn has_expired_if_current_from(map: &Storage<K, V>, key: &K, expire_at: u64) -> bool {
         let mg = map.pin();
 
         matches!(
@@ -381,11 +471,8 @@ where
             },
             None => return None,
         };
-        mg.compute(expired_key, |entry| match entry {
-            Some((_, entry)) if entry.expire_at.get() == Some(expired_at) && now >= expired_at => {
-                Operation::Remove
-            }
-            _ => Operation::Abort(()),
+        mg.compute(expired_key, |entry| {
+            self.map.expire_if_current(entry, expired_at, now)
         });
         None
     }
@@ -421,13 +508,8 @@ where
             // Keep the lazy-removal behavior of `get_entry`, while avoiding a
             // value clone for an entry that is already expired.
             let expired_key = stored_key.clone();
-            mg.compute(expired_key, |current| match current {
-                Some((_, current))
-                    if current.expire_at.get() == Some(expire_at) && now >= expire_at =>
-                {
-                    Operation::Remove
-                }
-                _ => Operation::Abort(()),
+            mg.compute(expired_key, |entry| {
+                self.map.expire_if_current(entry, expire_at, now)
             });
             return None;
         }
@@ -466,13 +548,8 @@ where
         // Match `get_entry`'s lazy deletion semantics without cloning the
         // value, which can be a large list/hash/set/stream.
         let expired_key = stored_key.clone();
-        mg.compute(expired_key, |current| match current {
-            Some((_, current))
-                if current.expire_at.get() == Some(expire_at) && now >= expire_at =>
-            {
-                Operation::Remove
-            }
-            _ => Operation::Abort(()),
+        mg.compute(expired_key, |entry| {
+            self.map.expire_if_current(entry, expire_at, now)
         });
         false
     }
@@ -489,13 +566,8 @@ where
             // TTL only needs entry metadata. Avoid cloning the payload just to
             // discover that the key is expired.
             let key = key.clone();
-            mg.compute(key, |current| match current {
-                Some((_, current))
-                    if current.expire_at.get() == Some(expire_at) && now >= expire_at =>
-                {
-                    Operation::Remove
-                }
-                _ => Operation::Abort(()),
+            mg.compute(key, |entry| {
+                self.map.expire_if_current(entry, expire_at, now)
             });
             return None;
         }
@@ -507,7 +579,8 @@ where
         let now = self.now_logical();
         let mg = self.map.pin();
         let result = mg.compute(key.clone(), |entry| match entry {
-            Some((_, entry)) if entry.expire_at.get().is_some_and(|at| now >= at) => {
+            Some((key, entry)) if entry.expire_at.get().is_some_and(|at| now >= at) => {
+                self.map.before_expiry(key, entry);
                 Operation::Remove
             }
             Some((_, entry)) => Operation::Insert(self.make_entry(entry.value.clone(), policy)),
@@ -546,7 +619,7 @@ where
     }
 
     fn spawn_active_expirer(
-        map: Arc<HashMap<K, Entry<V>>>,
+        map: Arc<Storage<K, V>>,
         logic_clock: Arc<AtomicU64>,
         expire_rx: Receiver<ExpireCommand<K>>,
     ) -> thread::JoinHandle<()> {
@@ -556,11 +629,11 @@ where
     }
 
     fn expire_worker(
-        map: Arc<HashMap<K, Entry<V>>>,
+        map: Arc<Storage<K, V>>,
         logic_clock: Arc<AtomicU64>,
         expire_rx: Receiver<ExpireCommand<K>>,
     ) {
-        let mut wheel = HierarchicalTimeWheel::new(logic_clock.load(Ordering::Relaxed));
+        let mut wheel = HierarchicalTimeWheel::new(logic_clock.load(Ordering::Acquire));
         let mut paused = false;
 
         loop {
@@ -581,7 +654,7 @@ where
     }
 
     fn handle_expire_command(
-        map: &HashMap<K, Entry<V>>,
+        map: &Storage<K, V>,
         logic_clock: &AtomicU64,
         wheel: &mut HierarchicalTimeWheel<K>,
         paused: &mut bool,
@@ -599,7 +672,7 @@ where
             ExpireCommand::ResumeAndWait(done) => {
                 *paused = false;
                 // Visit every pending timer, including deadlines at zero.
-                wheel.advance_large(logic_clock.load(Ordering::Relaxed), |key, expire_at| {
+                wheel.advance_large(logic_clock.load(Ordering::Acquire), |key, expire_at| {
                     Self::remove_expired_if_current_from(map, logic_clock, key, expire_at);
                 });
                 let _ = done.send(());
@@ -629,7 +702,7 @@ where
             ExpireCommand::Schedule { key, expire_at } => {
                 Self::advance_wheel(map, logic_clock, wheel);
 
-                let now = logic_clock.load(Ordering::Relaxed);
+                let now = logic_clock.load(Ordering::Acquire);
 
                 if expire_at <= now {
                     Self::remove_expired_if_current_from(map, logic_clock, key, expire_at);
@@ -640,7 +713,7 @@ where
             ExpireCommand::ScheduleBatch { items } => {
                 Self::advance_wheel(map, logic_clock, wheel);
 
-                let now = logic_clock.load(Ordering::Relaxed);
+                let now = logic_clock.load(Ordering::Acquire);
 
                 for item in items {
                     if item.expire_at <= now {
@@ -673,11 +746,11 @@ where
     }
 
     fn advance_wheel(
-        map: &HashMap<K, Entry<V>>,
+        map: &Storage<K, V>,
         logic_clock: &AtomicU64,
         wheel: &mut HierarchicalTimeWheel<K>,
     ) {
-        let now = logic_clock.load(Ordering::Relaxed);
+        let now = logic_clock.load(Ordering::Acquire);
 
         wheel.advance_to(now, |key, expire_at| {
             Self::remove_expired_if_current_from(map, logic_clock, key, expire_at);
@@ -698,9 +771,8 @@ where
         }
     }
 
-    /// Resume expiration after snapshot data and its incremental queue have
-    /// been restored. The acknowledgement is sent after one expiration pass
-    /// at the restored logical clock.
+    /// Resume after restoring snapshot data and its logical clock. Acknowledge
+    /// only after running the first expiration pass at the restored clock.
     pub fn resume_expire_worker_blocking(&self) {
         let (done_tx, done_rx) = bounded(1);
         if self
@@ -780,39 +852,62 @@ where
         self.map.guard()
     }
 
-    pub async fn dump_snapshots_to_writer<W>(&self, writer: &mut W) -> Result<u64, io::Error>
-    where
-        W: AsyncWrite + AsyncSeek + Unpin + Send,
-        K: Serialize,
-        V: Serialize,
-    {
-        let count_pos = writer.seek(SeekFrom::Current(0)).await?;
-        writer.write_u64(0).await?;
-        let mut entry_count = 0u64;
-        let map = self.map.pin_owned();
-        let now = self.now_logical();
-        for (key, entry) in map.iter() {
-            if entry.expire_at.get().is_some_and(|at| now >= at) {
-                continue;
-            }
-            let snapshot = entry.snapshot();
-            let key_bytes = bincode2::serialize(key)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let val_bytes = bincode2::serialize(&snapshot)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            writer.write_u64(key_bytes.len() as u64).await?;
-            writer.write_all(&key_bytes).await?;
-            writer.write_u64(val_bytes.len() as u64).await?;
-            writer.write_all(&val_bytes).await?;
-            entry_count = entry_count
-                .checked_add(1)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "too many entries"))?;
+    /// Inspect the physical entry before applying the current clock. An entry
+    /// that expired after the cut still belongs to the snapshot.
+    pub(crate) fn get_for_update(
+        &self,
+        key: &K,
+        before: impl FnOnce(&K, &Entry<V>),
+    ) -> Option<EntrySnapshot<V>> {
+        let map = self.map.pin();
+        let (key, entry) = map.get_key_value(key)?;
+        before(key, entry);
+        if entry
+            .expire_at
+            .get()
+            .is_some_and(|at| self.now_logical() >= at)
+        {
+            // Reuse lazy removal, including the current-deadline check, only
+            // on the expired path. A live update needs just one lookup.
+            return self.get_entry(key);
         }
-        let end_pos = writer.seek(SeekFrom::Current(0)).await?;
-        writer.seek(SeekFrom::Start(count_pos)).await?;
-        writer.write_u64(entry_count).await?;
-        writer.seek(SeekFrom::Start(end_pos)).await?;
-        Ok(entry_count)
+        Some(entry.snapshot())
+    }
+
+    pub(crate) fn visit_key(&self, key: &K, visit: impl FnOnce(&K, &Entry<V>)) {
+        let map = self.map.pin();
+        if let Some((key, entry)) = map.get_key_value(key) {
+            visit(key, entry);
+        }
+    }
+
+    /// A page releases its guard before the caller does any I/O. The capture
+    /// owns deadline filtering at the cut and deduplicates migration copies.
+    pub(crate) fn snapshot_page(
+        &self,
+        cursor: &mut map::SnapshotCursor,
+        count: usize,
+        visit: impl FnMut(&K, &Entry<V>) -> bool,
+    ) -> bool {
+        self.map.pin().snapshot_page(cursor, count, visit)
+    }
+
+    pub(crate) fn listen_for_expiry(
+        &self,
+        listener: ExpiryListener<K, V>,
+    ) -> std::io::Result<ExpirySubscription<K, V>> {
+        let mut slot = self.map.listener.write();
+        if slot.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "snapshot capture already active",
+            ));
+        }
+        *slot = Some(listener);
+        // The next Raft clock advance is a release operation. Expiration paths
+        // acquire the clock before deciding which entries they may remove.
+        self.map.listening.store(true, Ordering::Release);
+        Ok(ExpirySubscription(self.map.clone()))
     }
 
     pub fn keys(&self, pattern: &[u8], read_clock: Option<u64>) -> Vec<K>
@@ -821,7 +916,6 @@ where
     {
         let matcher = (pattern != b"*").then(|| GlobMatcher::new(pattern));
 
-        // 和 dump_snapshots_to_writer 一样，
         // 整次遍历固定使用同一个写逻辑时钟。
         let write_clock = self.now_logical();
         let map = self.map.pin();
@@ -843,7 +937,10 @@ where
                     }
                 }
 
-                if matcher.as_ref().is_none_or(|matcher| matcher.matches(key.as_ref())) {
+                if matcher
+                    .as_ref()
+                    .is_none_or(|matcher| matcher.matches(key.as_ref()))
+                {
                     Some(key.clone())
                 } else {
                     None
@@ -884,12 +981,6 @@ where
                 visit(key, &entry.value);
             }
         }
-    }
-
-    /// Filter stored values without cloning keys or payloads. Snapshot replay
-    /// uses this to preserve entries newer than a recorded database flush.
-    pub(crate) fn retain_values(&self, mut keep: impl FnMut(&V) -> bool) {
-        self.map.pin().retain(|_, entry| keep(&entry.value));
     }
 
     pub fn unlink_batch(&self, keys: &[K]) -> usize {

@@ -2,21 +2,19 @@
 //! tests compare sketches between replicas and across snapshot replay, not
 //! just replies.
 
+use super::snapshot_support::SnapshotRun;
 use crate::error::ProtocolError;
-use crate::protocol::cms::SketchLayout;
 use crate::protocol::lua::eval::EvalParams;
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::protocol::transaction::{QueuedOperation, exec::ExecParams};
-use crate::raft::types::core::mocha::core::{MyCache, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request, read_request};
+use crate::raft::types::core::mocha::core::MyCache;
+use crate::raft::types::core::mocha::request_handler::read_request;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::structure::count_min_sketch::CountMinSketch;
 use crate::raft::types::core::value_object::ValueObject;
-use crate::raft::types::entry::base_operation::BaseOperation;
-use crate::raft::types::entry::request::{AtomicRequest, Operation, RedisOperation, Request};
+use crate::raft::types::entry::request::{Operation, RedisOperation};
 use bytes::Bytes;
 use parking_lot::RwLock;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -65,24 +63,9 @@ fn apply(
     cache: &MyCache,
     operation: Operation,
     clock: u64,
-    snapshot: Option<(&mut Vec<AtomicRequest>, &mut u64)>,
+    run: Option<&mut SnapshotRun<'_>>,
 ) -> Value {
-    // The request must survive the encoding the Raft log uses.
-    let request = Request::new(clock, 0, operation);
-    let request: Request = bincode2::deserialize(&bincode2::serialize(&request).unwrap()).unwrap();
-    let (clock, db_number) = request.split_u64();
-    let mut update_type = match snapshot {
-        Some((queue, revision)) => UpdateType::Snapshot { queue, revision },
-        None => UpdateType::None,
-    };
-    let mut update = Update {
-        effects: None,
-        waiters: None,
-        db_number,
-        write_clock: cache.set_write_clock(clock),
-        update_type: &mut update_type,
-    };
-    do_request(cache, request.operation, &mut update, true)
+    super::snapshot_support::apply(cache, operation, 0, clock, run)
 }
 
 /// Run one client command: reads take the lease-read path, writes the log.
@@ -169,48 +152,13 @@ fn counted(width: u64, depth: u64, cell_size: u8, pairs: &[(&str, i64)]) -> Coun
     sketch
 }
 
-/// The sketch at `key` as the cache holds it, and its snapshot version.
-fn held(cache: &MyCache, key: &str) -> (Arc<RwLock<CountMinSketch>>, u64) {
+/// The actual sketch allocation held by this key.
+fn held(cache: &MyCache, key: &str) -> Arc<RwLock<CountMinSketch>> {
     let entry = cache.databases[0].mocha.get_entry(key.as_bytes()).unwrap();
-    let version = entry.value.version;
     let ValueObject::CountMin(sketch) = entry.value.data else {
         panic!("{key} is not a count-min sketch");
     };
-    (sketch, version)
-}
-
-async fn dump(cache: &MyCache) -> Vec<u8> {
-    let mut bytes = Cursor::new(Vec::new());
-    cache.dump_cache_to_writer(&mut bytes).await.unwrap();
-    bytes.into_inner()
-}
-
-async fn restore(full: &[u8], queue: &[AtomicRequest], clock: u64) -> MyCache {
-    let cache = MyCache::new(2).unwrap();
-    cache.pause_expire_workers();
-    cache
-        .load_cache_from_reader(&mut Cursor::new(full))
-        .await
-        .unwrap();
-    let queue: Vec<AtomicRequest> =
-        bincode2::deserialize(&bincode2::serialize(queue).unwrap()).unwrap();
-    for delta in queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: delta.expected_revision,
-            revision: delta.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: delta.db_number,
-            write_clock: cache.set_write_clock(delta.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(&cache, delta.request, &mut update);
-    }
-    cache.set_write_clock(clock);
-    cache.resume_expire_workers();
-    cache
+    sketch
 }
 
 #[test]
@@ -446,8 +394,7 @@ fn cms_initbydim_runs_inside_exec_and_lua() {
 
 #[test]
 fn cms_initbydim_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica applies the log normally; the other is in the snapshot
-    // `Start` phase, where a write is recorded only if it changed something.
+    // One replica captures a snapshot during these writes.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
 
@@ -519,8 +466,7 @@ fn cms_initbydim_keeps_replicas_identical_whether_or_not_they_are_snapshotting()
         ),
     ];
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected, changes) in operations {
         clock += 1;
@@ -528,28 +474,21 @@ fn cms_initbydim_keeps_replicas_identical_whether_or_not_they_are_snapshotting()
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
-        // A refused creation leaves no record and takes no revision.
+
         assert_eq!(
-            (queue.len(), revision) != before,
+            run_snapshot.state() != before,
             changes,
             "operation {clock}: {reply}"
         );
     }
-    // Each creation is recorded as itself: the three sent directly and the
-    // one the script made on its first run.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::CmsInitByDim(_)))
-        .count();
-    assert_eq!(recorded, 4);
 
     let keys = ["default", "wide", "once", "bad", "text"];
     for key in keys {
@@ -569,7 +508,7 @@ fn cms_initbydim_keeps_replicas_identical_whether_or_not_they_are_snapshotting()
 }
 
 #[tokio::test]
-async fn cms_initbydim_snapshot_cas_replays_every_scan_cut() {
+async fn cms_initbydim_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -616,28 +555,18 @@ async fn cms_initbydim_snapshot_cas_replays_every_scan_cut() {
         (script("15"), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
     // `brief` has expired by now; creating it again is a creation.
     while tick() < 400 {}
     let create = command(&["CMS.INITBYDIM", "brief", "5", "5"]);
-    let reply = apply(&cache, create, tick(), Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, create, tick(), Some(&mut run_snapshot));
     assert_eq!(text(reply), "+OK\r\n");
-    cuts.push(dump(&cache).await);
-
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::CmsInitByDim(_)))
-        .count();
-    assert_eq!(recorded, 6);
 
     let keys = ["old", "gone", "brief", "fresh", "batch", "once", "absent"];
     let expected = keys.map(|key| sketch(&cache, key));
@@ -648,8 +577,8 @@ async fn cms_initbydim_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(expected[4], Some((None, empty(20, 2, 2))));
     assert_eq!(expected[5], Some((None, empty(15, 4, 4))));
     assert_eq!(expected[6], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| sketch(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -665,7 +594,7 @@ async fn cms_sketch_with_a_ttl_survives_a_snapshot_as_it_is() {
     let stored = sketch(&cache, "s");
     assert_eq!(stored, Some((Some(5002), empty(2000, 7, 2))));
 
-    let restored = restore(&dump(&cache).await, &[], cache.get_write_clock()).await;
+    let restored = SnapshotRun::begin(&cache).restore_start().await;
     assert_eq!(sketch(&restored, "s"), stored);
     assert_eq!(text(run(&restored, &["TYPE", "s"])), "+CMSk-TYPE\r\n");
     // The restored sketch is still a sketch to the command that creates one.
@@ -909,8 +838,7 @@ fn cms_initbyprob_runs_inside_exec_and_lua() {
 
 #[test]
 fn cms_initbyprob_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica applies the log normally; the other is in the snapshot
-    // `Start` phase, where a write is recorded only if it changed something.
+    // One replica captures a snapshot during these writes.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
 
@@ -1001,8 +929,7 @@ fn cms_initbyprob_keeps_replicas_identical_whether_or_not_they_are_snapshotting(
         ),
     ];
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected, changes) in operations {
         clock += 1;
@@ -1010,42 +937,21 @@ fn cms_initbyprob_keeps_replicas_identical_whether_or_not_they_are_snapshotting(
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
-        // A refused creation leaves no record and takes no revision.
+
         assert_eq!(
-            (queue.len(), revision) != before,
+            run_snapshot.state() != before,
             changes,
             "operation {clock}: {reply}"
         );
     }
-    // Each creation is recorded as itself, the one the script made included,
-    // and what is recorded are the dimensions: replaying the record takes no
-    // floating-point arithmetic.
-    let recorded = queue
-        .iter()
-        .filter_map(|delta| match &delta.request {
-            BaseOperation::CmsInitByProb(request) => Some(request.layout),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let layout = |width, depth, cell_size| {
-        Ok(SketchLayout {
-            width,
-            depth,
-            cell_size,
-        })
-    };
-    assert_eq!(
-        recorded,
-        [layout(2000, 7, 4), layout(20000, 10, 8), layout(100, 7, 4)]
-    );
 
     let keys = ["usual", "fine", "once", "bad", "text"];
     for key in keys {
@@ -1065,7 +971,7 @@ fn cms_initbyprob_keeps_replicas_identical_whether_or_not_they_are_snapshotting(
 }
 
 #[tokio::test]
-async fn cms_initbyprob_snapshot_cas_replays_every_scan_cut() {
+async fn cms_initbyprob_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -1111,34 +1017,18 @@ async fn cms_initbyprob_snapshot_cas_replays_every_scan_cut() {
         (eval(CREATE_ONCE_BY_ACCURACY, &["once"], &["0.02"]), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
     // `brief` has expired by now; creating it again is a creation.
     while tick() < 400 {}
     let create = command(&["CMS.INITBYPROB", "brief", "0.999", "0.999"]);
-    let reply = apply(&cache, create, tick(), Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, create, tick(), Some(&mut run_snapshot));
     assert_eq!(text(reply), "+OK\r\n");
-    cuts.push(dump(&cache).await);
-
-    let recorded = |by_probability: bool| {
-        queue
-            .iter()
-            .filter(|delta| match delta.request {
-                BaseOperation::CmsInitByProb(_) => by_probability,
-                BaseOperation::CmsInitByDim(_) => !by_probability,
-                _ => false,
-            })
-            .count()
-    };
-    assert_eq!((recorded(true), recorded(false)), (5, 1));
 
     let keys = ["old", "gone", "brief", "fresh", "batch", "once", "absent"];
     let expected = keys.map(|key| sketch(&cache, key));
@@ -1149,8 +1039,8 @@ async fn cms_initbyprob_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(expected[4], Some((None, empty(1000, 2, 2))));
     assert_eq!(expected[5], Some((None, empty(100, 7, 4))));
     assert_eq!(expected[6], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| sketch(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -1475,8 +1365,8 @@ fn cms_incrby_runs_inside_exec_and_lua() {
     assert_eq!(sketch(&cache, "s"), Some((None, counted(50, 4, 1, &pairs))));
 }
 
-#[test]
-fn cms_incrby_writes_in_place_except_while_a_snapshot_scans() {
+#[tokio::test]
+async fn cms_incrby_preserves_the_snapshot_and_updates_live_counters() {
     let cache = MyCache::new(2).unwrap();
     let create = command(&["CMS.INITBYDIM", "s", "32", "3", "CELL_SIZE", "1"]);
     assert_eq!(text(apply(&cache, create, 1, None)), "+OK\r\n");
@@ -1484,50 +1374,41 @@ fn cms_incrby_writes_in_place_except_while_a_snapshot_scans() {
 
     // Normally the counters are changed where they are: an increment copies
     // nothing, whatever the size of the sketch.
-    let (before, _) = held(&cache, "s");
+    let before = held(&cache, "s");
     let reply = apply(&cache, count(&["a", "200"]), 2, None);
     assert_eq!(text(reply), "*1\r\n:200\r\n");
-    let (after, version) = held(&cache, "s");
+    let after = held(&cache, "s");
     assert!(Arc::ptr_eq(&before, &after));
-    assert_eq!(version, 0);
     assert_eq!(*after.read(), counted(32, 3, 1, &[("a", 200)]));
 
-    // In the `Start` phase the scan may be writing out the sketch it found.
-    // An increment leaves that one alone and counts in a copy, which becomes
-    // the value of the key under a version of its own.
-    let mut queue = Vec::new();
-    let mut revision = 0;
-    let scanned = after;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     let reply = apply(
         &cache,
         count(&["a", "5", "b", "1"]),
         3,
-        Some((&mut queue, &mut revision)),
+        Some(&mut run_snapshot),
     );
     assert_eq!(text(reply), "*2\r\n:205\r\n:1\r\n");
-    let (current, version) = held(&cache, "s");
-    assert!(!Arc::ptr_eq(&scanned, &current));
-    assert_eq!(*scanned.read(), counted(32, 3, 1, &[("a", 200)]));
+    let current = held(&cache, "s");
     let pairs = [("a", 205), ("b", 1)];
     assert_eq!(*current.read(), counted(32, 3, 1, &pairs));
-    assert_eq!((version, queue.len()), (1, 1));
-
-    // A command that changed no counter keeps the value the key has: its
-    // copy is dropped, and neither a version nor a record is spent on it.
     for pairs in [&["a", "100"][..], &["c", "-1"], &["a", "0", "b", "0"]] {
-        let reply = apply(&cache, count(pairs), 4, Some((&mut queue, &mut revision)));
+        let reply = apply(&cache, count(pairs), 4, Some(&mut run_snapshot));
         assert!(matches!(reply, Value::Array(_)), "{reply:?}");
-        let (unchanged, version) = held(&cache, "s");
+        let unchanged = held(&cache, "s");
         assert!(Arc::ptr_eq(&unchanged, &current));
-        assert_eq!((version, queue.len(), revision), (1, 1, 1));
     }
     assert_eq!(*current.read(), counted(32, 3, 1, &pairs));
+    let original = run_snapshot.restore_start().await;
+    assert_eq!(
+        *held(&original, "s").read(),
+        counted(32, 3, 1, &[("a", 200)])
+    );
 }
 
 #[test]
 fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica applies the log normally; the other is in the snapshot
-    // `Start` phase, where a write is recorded only if it changed something.
+    // One replica captures a snapshot during these writes.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
     let smallest = "-9223372036854775808";
@@ -1568,11 +1449,11 @@ fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
             "*2\r\n:220\r\n:25\r\n".into(),
             false,
         ),
-        // Up and down again by the same amount is still a write.
+        // Both increments succeed. They cancel out in the stored bytes.
         (
             command(&["CMS.INCRBY", "s", "c", "9", "c", "-9"]),
             "*2\r\n:9\r\n:0\r\n".into(),
-            true,
+            false,
         ),
         // Bad increments reach the log, since the key decides the reply, but
         // they count nothing on either replica.
@@ -1630,8 +1511,7 @@ fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
         ),
     ];
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected, changes) in operations {
         clock += 1;
@@ -1639,18 +1519,16 @@ fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
-        // A command that counted nothing leaves no record and takes no
-        // revision.
         assert_eq!(
-            (queue.len(), revision) != before,
+            run_snapshot.state() != before,
             changes,
             "operation {clock}: {reply}"
         );
@@ -1667,23 +1545,10 @@ fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
     let reply = text(apply(&plain, failing.clone(), clock, None));
     assert!(reply.starts_with("-ERR"), "{reply}");
     assert!(reply.contains("CMS: key does not exist"), "{reply}");
-    let recorded = queue.len();
-    let snapshot = Some((&mut queue, &mut revision));
+    let recorded = run_snapshot.state();
+    let snapshot = Some(&mut run_snapshot);
     assert_eq!(text(apply(&snapshotting, failing, clock, snapshot)), reply);
-    assert_eq!(queue.len(), recorded + 1);
-
-    // Each counting command is recorded as itself with the pairs it was
-    // given, the refused ones included: replaying it refuses them again.
-    let recorded = queue
-        .iter()
-        .filter_map(|delta| match &delta.request {
-            BaseOperation::CmsIncrBy(request) => {
-                Some(request.increments.as_ref().map(Vec::len).unwrap())
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(recorded, [3, 2, 2, 1, 2, 1, 1, 3, 1]);
+    assert_ne!(run_snapshot.state(), recorded);
 
     let pairs = [
         ("a", 200),
@@ -1716,7 +1581,7 @@ fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
 }
 
 #[tokio::test]
-async fn cms_incrby_snapshot_cas_replays_every_scan_cut() {
+async fn cms_incrby_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -1787,30 +1652,18 @@ async fn cms_incrby_snapshot_cas_replays_every_scan_cut() {
         (eval(COUNT_AND_MARK, &["fresh"], &["x"]), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
     // `brief` has expired by now. Counting in it finds no key, and replaying
     // what was counted before must not bring it back either.
     while tick() < 400 {}
     let late = command(&["CMS.INCRBY", "brief", "a", "1"]);
-    let before = (queue.len(), revision);
-    let reply = apply(&cache, late, tick(), Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, late, tick(), Some(&mut run_snapshot));
     assert_eq!(text(reply), KEY_NOT_FOUND);
-    assert_eq!((queue.len(), revision), before);
-    cuts.push(dump(&cache).await);
-
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::CmsIncrBy(_)))
-        .count();
-    assert_eq!(recorded, 11);
 
     let keys = ["old", "gone", "brief", "fresh", "absent"];
     let expected = keys.map(|key| sketch(&cache, key));
@@ -1838,8 +1691,8 @@ async fn cms_incrby_snapshot_cas_replays_every_scan_cut() {
     ];
     assert_eq!(expected[3], Some((None, counted(20, 4, 4, &fresh))));
     assert_eq!(expected[4], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| sketch(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -2020,7 +1873,7 @@ fn cms_query_changes_nothing() {
     let expire = command(&["PEXPIRE", "s", "5000"]);
     assert_eq!(text(apply(&cache, expire, 3, None)), ":1\r\n");
     let stored = sketch(&cache, "s");
-    let (before, version) = held(&cache, "s");
+    let before = held(&cache, "s");
 
     // On the lease-read path, for items that were counted and items that
     // were not.
@@ -2028,30 +1881,26 @@ fn cms_query_changes_nothing() {
     let seen = estimates(&cache, "s", &asked);
     assert_eq!(seen[..3], [3, 4, 5]);
     assert_eq!(seen[5], 3);
-    // In the log, and there in the snapshot `Start` phase as well, where a
-    // write would get a copy, a version and a record.
+    // The same queries remain read-only during a snapshot.
     let args = [&["CMS.QUERY", "s"][..], &asked].concat();
     let expected: String = seen
         .iter()
         .map(|estimate| format!(":{estimate}\r\n"))
         .collect();
     let expected = format!("*6\r\n{expected}");
-    let mut queue = Vec::new();
-    let mut revision = 9;
-    let reply = apply(&cache, command(&args), 4, Some((&mut queue, &mut revision)));
+    let mut run_snapshot = SnapshotRun::begin(&cache);
+    let reply = apply(&cache, command(&args), 4, Some(&mut run_snapshot));
     assert_eq!(text(reply), expected);
     let transaction = exec(&[&args, &["CMS.QUERY", "none", "a"], &args]);
-    let reply = apply(&cache, transaction, 5, Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, transaction, 5, Some(&mut run_snapshot));
     assert_eq!(
         text(reply),
         format!("*3\r\n{expected}{KEY_NOT_FOUND}{expected}")
     );
-    assert_eq!((queue.len(), revision), (0, 9));
 
-    // The same sketch object with the same counters, version and TTL.
-    let (after, kept) = held(&cache, "s");
+    // The same sketch object with the same counters and TTL.
+    let after = held(&cache, "s");
     assert!(Arc::ptr_eq(&before, &after));
-    assert_eq!(kept, version);
     assert_eq!(sketch(&cache, "s"), stored);
     assert_eq!(stored.unwrap().0, Some(5003));
 }
@@ -2165,7 +2014,7 @@ async fn cms_query_in_the_log_agrees_on_replicas_whether_or_not_they_are_snapsho
     // alone, and what the script adds follows from the estimates: a replica
     // that read any of them differently would hold different counters from
     // then on. `plain` counts in place and serves lease reads, `snapshotting`
-    // is in the snapshot `Start` phase and publishes a copy for every write,
+    // applies the same requests with an active capture,
     // and a third is restored from that snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
@@ -2178,12 +2027,10 @@ async fn cms_query_in_the_log_agrees_on_replicas_whether_or_not_they_are_snapsho
             "*2\r\n:2\r\n:1\r\n"
         );
     }
-    let scan = dump(&snapshotting).await;
 
     let items: Vec<String> = (0..11).map(|item| format!("item{item}")).collect();
     let asked: Vec<&str> = items.iter().map(String::as_str).chain(["never"]).collect();
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 2;
     let mut answers = std::collections::HashSet::new();
     for round in 0..300_usize {
@@ -2200,12 +2047,7 @@ async fn cms_query_in_the_log_agrees_on_replicas_whether_or_not_they_are_snapsho
             clock += 1;
             let expected = text(apply(&plain, operation.clone(), clock, None));
             assert!(!expected.starts_with('-'), "{expected}");
-            let reply = apply(
-                &snapshotting,
-                operation,
-                clock,
-                Some((&mut queue, &mut revision)),
-            );
+            let reply = apply(&snapshotting, operation, clock, Some(&mut run_snapshot));
             assert_eq!(text(reply), expected, "round {round}");
             answers.insert(expected);
         }
@@ -2215,13 +2057,10 @@ async fn cms_query_in_the_log_agrees_on_replicas_whether_or_not_they_are_snapsho
             "round {round}"
         );
     }
-    // The estimates kept changing. The queries are not recorded for the
-    // snapshot; the writes are: the increment of each round, and the
-    // increments and the string of each script.
     assert!(answers.len() > 400, "{}", answers.len());
-    assert_eq!(queue.len(), 900);
+    assert_eq!(run_snapshot.len(), 600);
 
-    let restored = restore(&scan, &queue, clock).await;
+    let restored = run_snapshot.recover_at(0).await;
     let expected = sketch(&plain, "s").unwrap();
     let read = estimates(&plain, "s", &asked);
     // The item that was never counted reads what the others left.
@@ -2270,12 +2109,11 @@ fn cms_query_never_observes_a_command_half_counted() {
         }
 
         // Two up and one down, so a count also moves back. The second half
-        // runs in the snapshot `Start` phase, where a write changes a copy
-        // and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // runs during an active snapshot.
+        let mut run_snapshot = None;
         for step in 2..=6_000_u32 {
-            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let snapshot = (step > 3_000)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let (value, estimate) = match step % 2 {
                 0 => ("-1", step / 2),
                 _ => ("2", step / 2 + 2),
@@ -2969,8 +2807,8 @@ fn cms_merge_runs_inside_exec_and_lua() {
     assert_eq!(sketch(&cache, "none"), None);
 }
 
-#[test]
-fn cms_merge_writes_in_place_except_while_a_snapshot_scans() {
+#[tokio::test]
+async fn cms_merge_preserves_the_snapshot_and_updates_live_counters() {
     let cache = MyCache::new(2).unwrap();
     for (clock, setup, reply) in [
         (
@@ -2997,77 +2835,51 @@ fn cms_merge_writes_in_place_except_while_a_snapshot_scans() {
 
     // Normally the destination is merged into where it is: no second array
     // is allocated, and the sources are read where they are.
-    let (before, _) = held(&cache, "d");
-    let (source, _) = held(&cache, "s");
+    let before = held(&cache, "d");
+    let source = held(&cache, "s");
     let add_three = merge(&["2", "d", "s", "WEIGHTS", "1", "3"]);
     assert_eq!(text(apply(&cache, add_three, 3, None)), "+OK\r\n");
-    let (after, version) = held(&cache, "d");
+    let after = held(&cache, "d");
     assert!(Arc::ptr_eq(&before, &after));
-    assert_eq!(version, 0);
     assert_eq!(*after.read(), of(&[("a", 16), ("b", 2)]));
 
-    // In the `Start` phase the scan may be writing out the sketch it found.
-    // A merge leaves that one alone and builds its sums in a copy, which
-    // becomes the value of the key under a version of its own.
-    let mut queue = Vec::new();
-    let mut revision = 0;
-    let scanned = after;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     let add = merge(&["2", "d", "s"]);
-    let reply = apply(&cache, add, 4, Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, add, 4, Some(&mut run_snapshot));
     assert_eq!(text(reply), "+OK\r\n");
-    let (current, version) = held(&cache, "d");
-    assert!(!Arc::ptr_eq(&scanned, &current));
-    assert_eq!(*scanned.read(), of(&[("a", 16), ("b", 2)]));
+    let current = held(&cache, "d");
     assert_eq!(*current.read(), of(&[("a", 21), ("b", 2)]));
-    assert_eq!((version, queue.len(), revision), (1, 1, 1));
-    // The record for the snapshot is the sketch the merge left, not the
-    // command: a replay does not read the sources again. It holds a copy of
-    // its own, which later writes to the key cannot reach.
-    let BaseOperation::Insert(recorded) = &queue[0].request else {
-        panic!("{:?}", queue[0].request);
-    };
-    let ValueObject::CountMin(copy) = &recorded.value else {
-        panic!("{:?}", recorded.value);
-    };
-    let copy = copy.clone();
-    assert_eq!((&recorded.key[..], recorded.expires_at), (&b"d"[..], 0));
-    assert!(!Arc::ptr_eq(&copy, &current));
-    assert_eq!(*copy.read(), of(&[("a", 21), ("b", 2)]));
-
-    // A merge that is refused keeps the value the key has: its copy is
-    // dropped, and neither a version nor a record is spent on it.
     for rest in [
         &["2", "d", "s", "WEIGHTS", "1", "100"][..],
         &["2", "s", "none"],
         &["x", "s"],
         &["1", "s", "WEIGHTS", "x"],
     ] {
-        let reply = apply(&cache, merge(rest), 5, Some((&mut queue, &mut revision)));
+        let reply = apply(&cache, merge(rest), 5, Some(&mut run_snapshot));
         assert!(text(reply).starts_with("-CMS: "), "{rest:?}");
-        let (unchanged, version) = held(&cache, "d");
+        let unchanged = held(&cache, "d");
         assert!(Arc::ptr_eq(&unchanged, &current));
-        assert_eq!((version, queue.len(), revision), (1, 1, 1));
     }
     assert_eq!(*current.read(), of(&[("a", 21), ("b", 2)]));
 
-    // Once the scan is over the key is written in place again, and the
-    // record keeps what it held.
+    let restored = run_snapshot.restore_start().await;
+    let copy = held(&restored, "d");
+    assert_eq!(*copy.read(), of(&[("a", 16), ("b", 2)]));
     assert_eq!(text(apply(&cache, merge(&["1", "s"]), 6, None)), "+OK\r\n");
-    let (later, _) = held(&cache, "d");
+    let later = held(&cache, "d");
     assert!(Arc::ptr_eq(&later, &current));
     assert_eq!(*later.read(), of(&[("a", 5)]));
-    assert_eq!(*copy.read(), of(&[("a", 21), ("b", 2)]));
+    assert_eq!(*copy.read(), of(&[("a", 16), ("b", 2)]));
     // No merge copied or changed its source.
-    let (same, _) = held(&cache, "s");
+    let same = held(&cache, "s");
     assert!(Arc::ptr_eq(&source, &same));
     assert_eq!(*same.read(), of(&[("a", 5)]));
 }
 
 #[tokio::test]
 async fn cms_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // `plain` merges in place. `snapshotting` is in the snapshot `Start`
-    // phase, where a merge works on a copy and its result is recorded, and a
-    // third replica is restored from that snapshot. The sketches are narrow,
+    // The two replicas apply the same merges while one captures a snapshot.
+    // A third is restored from that snapshot. The sketches are narrow,
     // so counters are shared, and two bytes wide, so some sums do not fit.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
@@ -3083,11 +2895,9 @@ async fn cms_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting
             assert_eq!(text(apply(cache, command(setup), clock, None)), "+OK\r\n");
         }
     }
-    let scan = dump(&snapshotting).await;
-    let (in_place, _) = held(&plain, "d");
+    let in_place = held(&plain, "d");
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let (mut merged, mut refused) = (0, 0);
     for round in 0..300_usize {
         let first = format!("item{}", round % 5);
@@ -3140,12 +2950,7 @@ async fn cms_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting
         for operation in operations {
             clock += 1;
             let expected = text(apply(&plain, operation.clone(), clock, None));
-            let reply = apply(
-                &snapshotting,
-                operation,
-                clock,
-                Some((&mut queue, &mut revision)),
-            );
+            let reply = apply(&snapshotting, operation, clock, Some(&mut run_snapshot));
             assert_eq!(text(reply), expected, "round {round}");
             merged += usize::from(expected == "+OK\r\n");
             refused += usize::from(expected == MERGE_OVERFLOW);
@@ -3159,9 +2964,9 @@ async fn cms_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting
     let counted = (total(&plain, "a"), total(&plain, "b"));
     assert!(counted.0 > 500 && counted.1 > 500, "{counted:?}");
     // The plain replica never replaced the destination.
-    assert!(Arc::ptr_eq(&in_place, &held(&plain, "d").0));
+    assert!(Arc::ptr_eq(&in_place, &held(&plain, "d")));
 
-    let restored = restore(&scan, &queue, clock).await;
+    let restored = run_snapshot.recover_at(0).await;
     for key in ["d", "a", "b"] {
         let expected = sketch(&plain, key);
         assert!(expected.is_some());
@@ -3175,7 +2980,7 @@ async fn cms_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting
 }
 
 #[tokio::test]
-async fn cms_merge_snapshot_cas_replays_every_scan_cut() {
+async fn cms_merge_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -3260,8 +3065,6 @@ async fn cms_merge_snapshot_cas_replays_every_scan_cut() {
             ]),
             true,
         ),
-        // Merging a sketch into itself with weight one writes what it holds.
-        (command(&["CMS.MERGE", "old", "1", "old"]), true),
         (
             exec(&[
                 &["CMS.MERGE", "old", "1", "from"],
@@ -3274,39 +3077,36 @@ async fn cms_merge_snapshot_cas_replays_every_scan_cut() {
         (eval(MERGE_UP_TO_A_HUNDRED, &["gone", "old"], &[]), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
+    // A self-merge with weight one succeeds and preserves every byte.
+    let before = run_snapshot.state();
+    let reply = apply(
+        &cache,
+        command(&["CMS.MERGE", "old", "1", "old"]),
+        tick(),
+        Some(&mut run_snapshot),
+    );
+    assert_eq!(text(reply), "+OK\r\n");
+    assert_eq!(run_snapshot.state(), before);
     // `brief` has expired by now. Merging into it finds no key, and
     // replaying what was merged into it before must not bring it back.
     while tick() < 400 {}
     let late = command(&["CMS.MERGE", "brief", "1", "from"]);
-    let before = (queue.len(), revision);
-    let reply = apply(&cache, late, tick(), Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, late, tick(), Some(&mut run_snapshot));
     assert_eq!(text(reply), KEY_NOT_FOUND);
-    assert_eq!((queue.len(), revision), before);
-    cuts.push(dump(&cache).await);
-
-    // Every merge that went through is recorded as the sketch it left.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::Insert(_)))
-        .count();
-    assert!(recorded >= 10, "{recorded}");
 
     let keys = ["old", "from", "gone", "brief", "absent"];
     let expected = keys.map(|key| sketch(&cache, key));
     assert!(expected[0].is_some() && expected[1].is_some() && expected[2].is_some());
     assert_eq!((&expected[3], &expected[4]), (&None, &None));
     assert!(estimates(&cache, "gone", &["x"])[0] >= 100);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| sketch(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -3342,18 +3142,17 @@ fn cms_merge_is_never_observed_halfway() {
         }
 
         // Two up and one down, so every counter also moves back. The second
-        // half runs in the snapshot `Start` phase, where a merge changes a
-        // copy and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // half runs during an active snapshot.
+        let mut run_snapshot = None;
         for step in 1..=6_000_u32 {
-            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let snapshot = (step > 3_000)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let weight = if step % 2 == 1 { "2" } else { "-1" };
             let merge = command(&["CMS.MERGE", "d", "2", "d", "s", "WEIGHTS", "1", weight]);
             let reply = apply(&cache, merge, u64::from(step), snapshot);
             assert_eq!(text(reply), "+OK\r\n", "{step}");
         }
-        assert_eq!(queue.len(), 3_000);
+        assert_eq!(run_snapshot.as_ref().unwrap().len(), 3_000);
         done.store(true, Ordering::Release);
     });
 

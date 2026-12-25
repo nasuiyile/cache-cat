@@ -7,11 +7,9 @@ use crate::protocol::key::persist::PersistReq;
 use crate::protocol::key::pexpire::PExpireReq;
 use crate::protocol::key::unlink::{UnlinkParams, UnlinkReq};
 use crate::protocol::set::spop::SPopReq;
-use crate::raft::types::core::mocha::core::{MyCache, Update, UpdateType, next_snapshot_revision};
+use crate::raft::types::core::mocha::core::{MyCache, Update, UpdateType};
 use crate::raft::types::core::response_value::Value;
-use crate::raft::types::entry::base_operation::{BaseOperation, InsertReq};
-use crate::raft::types::entry::request::AtomicRequest;
-use crate::utils::OptionalU64;
+use crate::raft::types::entry::base_operation::InsertReq;
 
 impl MyCache {
     pub fn redis_del(&self, params: DelParams, update: &mut Update<'_>, external: bool) -> Value {
@@ -86,45 +84,10 @@ impl MyCache {
             Err(err) => return err,
             Ok(cache) => &cache.mocha,
         };
-        //是否删除了元素
-        match update.update_type {
-            UpdateType::None => {
-                let existed = cache.unlink(&del_req.key);
-                if existed {
-                    Value::Integer(1)
-                } else {
-                    Value::Integer(0)
-                }
-            }
-
-            UpdateType::Snapshot { queue, revision } => {
-                let Some(entry) = cache.get(&del_req.key) else {
-                    return Value::Integer(0);
-                };
-                if !cache.unlink(&del_req.key) {
-                    return Value::Integer(0);
-                }
-                queue.push(AtomicRequest {
-                    expected_revision: OptionalU64::some(entry.version),
-                    version: next_snapshot_revision(revision),
-                    request: BaseOperation::Unlink(del_req),
-                    write_clock: update.write_clock,
-                    db_number: update.db_number,
-                });
-                Value::Integer(1)
-            }
-            UpdateType::CAS {
-                expected_revision, ..
-            } => {
-                if let Some(entry) = cache.get(&del_req.key)
-                    && expected_revision.get() == Some(entry.version)
-                {
-                    cache.remove(&del_req.key);
-                    return Value::Integer(1);
-                }
-                Value::Integer(0)
-            }
+        if let UpdateType::Snapshot(capture) = update.update_type {
+            capture.preserve_key(update.db_number, cache, &del_req.key);
         }
+        Value::Integer(i64::from(cache.unlink(&del_req.key)))
     }
 
     pub fn del(&self, del_req: DelReq, update: &mut Update) -> Value {
@@ -132,47 +95,13 @@ impl MyCache {
             Err(err) => return err,
             Ok(cache) => &cache.mocha,
         };
-        //是否删除了元素
-        match update.update_type {
-            UpdateType::None => {
-                let existed = cache.remove(&del_req.key);
-                if existed.is_some() {
-                    Value::Integer(1)
-                } else {
-                    Value::Integer(0)
-                }
-            }
-
-            UpdateType::Snapshot { queue, revision } => {
-                // remove returns only logically live entries, so missing or
-                // expired keys neither affect the reply nor add a delta.
-                let Some(entry) = cache.remove(&del_req.key) else {
-                    return Value::Integer(0);
-                };
-                queue.push(AtomicRequest {
-                    expected_revision: OptionalU64::some(entry.version),
-                    version: next_snapshot_revision(revision),
-                    request: BaseOperation::Del(del_req),
-                    write_clock: update.write_clock,
-                    db_number: update.db_number,
-                });
-                Value::Integer(1)
-            }
-            UpdateType::CAS {
-                expected_revision, ..
-            } => {
-                if let Some(entry) = cache.get(&del_req.key)
-                    && expected_revision.get() == Some(entry.version)
-                {
-                    cache.remove(&del_req.key);
-                    return Value::Integer(1);
-                }
-                Value::Integer(0)
-            }
+        if let UpdateType::Snapshot(capture) = update.update_type {
+            capture.preserve_key(update.db_number, cache, &del_req.key);
         }
+        Value::Integer(i64::from(cache.remove(&del_req.key).is_some()))
     }
 
-    pub fn flush_db(&self, req: FlushDBReq, update: &mut Update, external: bool) -> Value {
+    pub fn flush_db(&self, _req: FlushDBReq, update: &mut Update, external: bool) -> Value {
         let _lock = if external {
             Some(self.read_lock.write())
         } else {
@@ -182,60 +111,24 @@ impl MyCache {
             Err(err) => return err,
             Ok(cache) => &cache.mocha,
         };
-        match update.update_type {
-            UpdateType::None => {
-                cache.clear();
-            }
-            UpdateType::Snapshot { queue, revision } => {
-                queue.push(AtomicRequest {
-                    expected_revision: OptionalU64::NONE,
-                    version: next_snapshot_revision(revision),
-                    request: BaseOperation::FlushDB(req.clone()),
-                    write_clock: update.write_clock,
-                    db_number: update.db_number,
-                });
-                cache.clear();
-            }
-            UpdateType::CAS { revision, .. } => {
-                // Full traversal may already contain writes made after this
-                // FLUSH. Keep those entries while removing the older state.
-                cache.retain_values(|value| value.version >= *revision);
-            }
+        if let UpdateType::Snapshot(capture) = update.update_type {
+            capture.preserve_db(update.db_number, cache);
         }
+        cache.clear();
         Value::ok()
     }
 
-    pub fn flush_all(&self, req: FlushAllReq, update: &mut Update, external: bool) -> Value {
+    pub fn flush_all(&self, _req: FlushAllReq, update: &mut Update, external: bool) -> Value {
         let _lock = if external {
             Some(self.read_lock.write())
         } else {
             None
         };
-        match update.update_type {
-            UpdateType::None => {
-                for database in &self.databases {
-                    database.mocha.clear();
-                }
+        for (db, database) in self.databases.iter().enumerate() {
+            if let UpdateType::Snapshot(capture) = update.update_type {
+                capture.preserve_db(db as u16, &database.mocha);
             }
-            UpdateType::Snapshot { queue, revision } => {
-                queue.push(AtomicRequest {
-                    expected_revision: OptionalU64::NONE,
-                    version: next_snapshot_revision(revision),
-                    request: BaseOperation::FlushAll(req.clone()),
-                    write_clock: update.write_clock,
-                    db_number: update.db_number,
-                });
-                for database in &self.databases {
-                    database.mocha.clear();
-                }
-            }
-            UpdateType::CAS { revision, .. } => {
-                for database in &self.databases {
-                    database
-                        .mocha
-                        .retain_values(|value| value.version >= *revision);
-                }
-            }
+            database.mocha.clear();
         }
         Value::ok()
     }
@@ -261,9 +154,9 @@ mod tests {
     use bytes::Bytes;
 
     #[test]
-    fn snapshot_deletes_of_missing_or_expired_keys_do_not_enqueue() {
+    fn snapshot_deletes_of_missing_or_expired_keys_do_not_enqueue() -> anyhow::Result<()> {
         for unlink in [false, true] {
-            let cache = MyCache::new(1).unwrap();
+            let cache = MyCache::new(1)?;
             // Keep the expired entry physically present to exercise the command's
             // logical expiration check rather than a background worker deletion.
             cache.pause_expire_workers();
@@ -273,13 +166,9 @@ mod tests {
                 10,
             );
             cache.set_write_clock(10);
-            let mut queue = Vec::new();
-            let mut revision = 0;
+            let build = cache.begin_snapshot()?;
             {
-                let mut update_type = UpdateType::Snapshot {
-                    queue: &mut queue,
-                    revision: &mut revision,
-                };
+                let mut update_type = UpdateType::Snapshot(build.capture());
                 let mut update = Update {
                     effects: None,
                     waiters: None,
@@ -297,31 +186,24 @@ mod tests {
                     assert_eq!(reply.encode(), b":0\r\n");
                 }
             }
-            assert!(queue.is_empty());
-            assert_eq!(revision, 0);
+            assert_eq!(build.capture().pending_bytes(), 0);
             cache.resume_expire_workers();
         }
+        Ok(())
     }
 
-    #[test]
-    fn replayed_flush_preserves_newer_entries_and_database_scope() {
+    #[tokio::test]
+    async fn flush_preserves_the_original_entries_and_database_scope() -> anyhow::Result<()> {
         for all in [false, true] {
-            let cache = MyCache::new(2).unwrap();
+            let cache = MyCache::new(2)?;
             for database in &cache.databases {
-                for (key, version) in [(b"normal".as_slice(), 0), (b"old", 3), (b"new", 9)] {
-                    database.mocha.insert_persistent(
-                        Bytes::copy_from_slice(key),
-                        MyValue {
-                            version,
-                            data: ValueObject::Int(version as i64),
-                        },
-                    );
-                }
+                database.mocha.insert_persistent(
+                    Bytes::from_static(b"old"),
+                    MyValue::new(ValueObject::Int(42)),
+                );
             }
-            let mut update_type = UpdateType::CAS {
-                expected_revision: OptionalU64::NONE,
-                revision: 7,
-            };
+            let build = cache.begin_snapshot()?;
+            let mut update_type = UpdateType::Snapshot(build.capture());
             let mut update = Update {
                 effects: None,
                 waiters: None,
@@ -335,12 +217,23 @@ mod tests {
                 cache.flush_db(FlushDBReq { async_mode: false }, &mut update, true)
             };
             assert_eq!(reply.encode(), b"+OK\r\n");
+            let mut body = Vec::new();
+            cache.write_snapshot_body(build, &mut body).await?;
+            let restored = MyCache::new(2)?;
+            restored.restore_bytes(&body)?;
             for (index, database) in cache.databases.iter().enumerate() {
-                let cleared = all || index == 1;
-                assert_eq!(database.mocha.get(b"normal".as_slice()).is_none(), cleared);
-                assert_eq!(database.mocha.get(b"old".as_slice()).is_none(), cleared);
-                assert_eq!(database.mocha.get(b"new".as_slice()).unwrap().version, 9);
+                assert_eq!(
+                    database.mocha.get(b"old".as_slice()).is_none(),
+                    all || index == 1
+                );
+                assert!(
+                    restored.databases[index]
+                        .mocha
+                        .get(b"old".as_slice())
+                        .is_some()
+                );
             }
         }
+        Ok(())
     }
 }

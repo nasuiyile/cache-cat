@@ -1,4 +1,4 @@
-use crate::raft::types::core::mocha::core::{ApplyEffects, MyCache, Update, UpdateType};
+use crate::raft::types::core::mocha::core::{ApplyEffects, MyCache, Update};
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::structure::stream::AddId;
 use crate::raft::types::entry::base_operation::BaseOperation;
@@ -144,7 +144,6 @@ pub fn base_request(
     base_operation: BaseOperation,
     update: &mut Update,
 ) -> Value {
-    // Snapshot replay has no outer Lua/EXEC lock to reuse.
     base_request_inner(my_cache, base_operation, update, true)
 }
 
@@ -174,7 +173,6 @@ fn base_request_inner(
                 param.id = AddId::AutoSequence(update.write_clock);
             }
             let key = (update.effects.is_some()
-                && !matches!(update.update_type, UpdateType::CAS { .. })
                 && update
                     .waiters
                     .as_deref()
@@ -443,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_restore_replays_persist_before_expiration() {
+    fn restore_defers_expiration_until_the_restored_clock_is_ready() {
         let cache = MyCache::new(1).unwrap();
         let key = Bytes::from_static(b"restore-key");
 
@@ -462,16 +460,13 @@ mod tests {
         );
 
         // Force the worker to process its queue at a clock beyond the deadline:
-        // even then, a paused worker must not delete the key before replay.
+        // even then, a paused worker must not delete the key before restoration finishes.
         cache.set_write_clock(1_000);
         cache.databases[0].mocha.active_expire_cycle_blocking();
         cache.reset_write_clock();
         cache.set_write_clock(400);
 
-        let mut update_type = UpdateType::CAS {
-            expected_revision: crate::utils::OptionalU64::some(0),
-            revision: 1,
-        };
+        let mut update_type = UpdateType::None;
         let mut update = Update {
             db_number: 0,
             write_clock: 400,
@@ -888,7 +883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replayed_xadd_does_not_leak_notifications_to_live_apply() {
+    async fn internal_xadd_does_not_leak_notifications_to_live_apply() {
         let cache = MyCache::new(1).unwrap();
         let stream = Bytes::from_static(b"stream");
         let mut reader = cache
@@ -897,10 +892,7 @@ mod tests {
             .await
             .register_stream(vec![(0, stream.clone())], None, read_params(&stream))
             .unwrap();
-        let mut update_type = UpdateType::CAS {
-            expected_revision: crate::utils::OptionalU64::NONE,
-            revision: 1,
-        };
+        let mut update_type = UpdateType::None;
         let mut update = Update {
             db_number: 0,
             write_clock: 1234,

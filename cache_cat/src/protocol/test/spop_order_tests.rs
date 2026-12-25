@@ -1,24 +1,19 @@
 //! SPOP relies on replicated dense member order, not local hash-table layout.
 
+use super::snapshot_support;
 use crate::protocol::lua::eval::EvalParams;
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::protocol::transaction::{QueuedOperation, exec::ExecParams};
-use crate::raft::store::snapshot::snapshot_handler::{
-    dump_cache_to_path, get_snapshot_file_name, load_cache_from_path,
-};
-use crate::raft::store::statemachine::{RaftMetaData, SnapshotState};
 use crate::raft::types::core::mocha::core::{MyCache, MyValue, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request};
+use crate::raft::types::core::mocha::request_handler::do_request;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::structure::scan_set::ScanSet;
 use crate::raft::types::core::value_object::ValueObject;
-use crate::raft::types::entry::base_operation::BaseOperation;
 use crate::raft::types::entry::request::{Operation, RedisOperation};
 use ahash::RandomState;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
 
 fn request(args: &[&str]) -> Operation {
     let values = args
@@ -96,13 +91,12 @@ fn apply<'a>(
     reply
 }
 
-#[test]
-fn spop_history_preserves_order_across_local_layouts_and_snapshot_clones() {
+#[tokio::test]
+async fn spop_history_preserves_order_during_snapshot_across_local_layouts() {
     let snapshotter = replica(1, 4096);
     let follower = replica(101, 128);
     let frozen = set(&snapshotter, "bag");
     let original_order = frozen.lock().iter().cloned().collect::<Vec<_>>();
-    let original_bytes = frozen.lock().allocated_bytes();
     assert_ne!(
         frozen.lock().hasher().hash_one(b"probe"),
         set(&follower, "bag").lock().hasher().hash_one(b"probe")
@@ -148,18 +142,15 @@ fn spop_history_preserves_order_across_local_layouts_and_snapshot_clones() {
         request(&["SPOP", "bag", "0"]),
     ]);
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut snapshot = snapshot_support::SnapshotRun::begin(&snapshotter);
     for (index, operation) in operations.into_iter().enumerate() {
         let clock = 200 + index as u64;
-        let left = apply(
+        let left = snapshot_support::apply(
             &snapshotter,
             operation.clone(),
+            0,
             clock,
-            &mut UpdateType::Snapshot {
-                queue: &mut queue,
-                revision: &mut revision,
-            },
+            Some(&mut snapshot),
         );
         let right = apply(&follower, operation, clock, &mut UpdateType::None);
         for proto in [2, 3] {
@@ -192,30 +183,15 @@ fn spop_history_preserves_order_across_local_layouts_and_snapshot_clones() {
                 "saved",
             ],
         );
-        if index == 0 {
-            assert!(set(&snapshotter, "bag").lock().allocated_bytes() < original_bytes / 2);
-        }
     }
-    assert_eq!(
-        frozen.lock().iter().cloned().collect::<Vec<_>>(),
-        original_order
-    );
+    let restored = snapshot.restore_start().await;
+    assert_eq!(order(&restored, "bag").unwrap(), original_order);
 }
 
 #[tokio::test]
-async fn spop_order_survives_disk_snapshot_with_applied_and_skipped_cas_deltas() {
-    let source = Arc::new(replica(3, 4096));
-    let full_view = Arc::new(MyCache::new(1).unwrap());
-    full_view.pause_expire_workers();
-    for key in ["bag", "late", "other"] {
-        let entry = source.databases[0].mocha.get_entry(key.as_bytes()).unwrap();
-        full_view.databases[0]
-            .mocha
-            .insert_snapshot(key.into(), entry);
-    }
-
-    let mut queue = Vec::new();
-    let mut revision = 0;
+async fn spop_order_survives_snapshot_and_raft_replay() {
+    let source = replica(3, 4096);
+    let mut snapshot = snapshot_support::SnapshotRun::begin(&source);
     for (index, args) in [
         vec!["SPOP", "bag", "5"],
         vec!["SADD", "bag", "during", "during"],
@@ -229,86 +205,17 @@ async fn spop_order_survives_disk_snapshot_with_applied_and_skipped_cas_deltas()
     .iter()
     .enumerate()
     {
-        apply(
+        let reply = snapshot_support::apply(
             &source,
             request(args),
+            0,
             200 + index as u64,
-            &mut UpdateType::Snapshot {
-                queue: &mut queue,
-                revision: &mut revision,
-            },
+            Some(&mut snapshot),
         );
-        if index == 2 {
-            // Model a full traversal that saw bag before its first write,
-            // late after its first SPOP, and stored before it was created.
-            // Snapshot writes isolate these captured mutable payloads.
-            let entry = source.databases[0]
-                .mocha
-                .get_entry(b"late".as_slice())
-                .unwrap();
-            full_view.databases[0]
-                .mocha
-                .insert_snapshot("late".into(), entry);
-        }
+        assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
     }
-    assert_eq!(queue.len(), 8);
-    let clock = source.get_write_clock();
-    full_view.set_write_clock(clock);
-    let directory = tempfile::tempdir().unwrap();
-    dump_cache_to_path(
-        full_view,
-        directory.path(),
-        Arc::new(AsyncMutex::new(RaftMetaData {
-            snapshot_state: SnapshotState::Start,
-            snapshot_revision: revision,
-            last_applied_log_id: None,
-            last_membership: Default::default(),
-        })),
-        Arc::new(AsyncMutex::new(queue)),
-    )
-    .await
-    .unwrap();
-
-    let restored = Arc::new(MyCache::new(1).unwrap());
-    restored.pause_expire_workers();
-    let (_, queue, saved_clock, saved_revision) = load_cache_from_path(
-        restored.clone(),
-        directory
-            .path()
-            .join("snapshot")
-            .join(get_snapshot_file_name()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(saved_revision, revision);
-    let mut skipped = 0;
-    for delta in queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: delta.expected_revision,
-            revision: delta.version,
-        };
-        let mut update = Update {
-            db_number: delta.db_number,
-            write_clock: restored.set_write_clock(delta.write_clock),
-            update_type: &mut update_type,
-            effects: None,
-            waiters: None,
-        };
-        let already_in_full = matches!(
-            &delta.request,
-            BaseOperation::SPop(params) if params.key.as_ref() == b"late"
-        );
-        let reply = base_request(&restored, delta.request, &mut update);
-        if already_in_full {
-            assert!(matches!(reply, Value::Null));
-            skipped += 1;
-        } else {
-            assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
-        }
-    }
-    assert_eq!(skipped, 1);
-    restored.set_write_clock(saved_clock);
+    let saved_clock = source.get_write_clock();
+    let restored = snapshot.recover_at(0).await;
     assert_same_sets(&source, &restored, &["bag", "late", "other", "stored"]);
 
     for (index, args) in [

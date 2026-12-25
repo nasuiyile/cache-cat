@@ -186,3 +186,22 @@ fn independent_cursors_survive_interleaved_resize_and_value_updates() {
     assert_eq!(seen[0], expected);
     assert_eq!(seen[1], expected);
 }
+
+#[test]
+fn snapshot_byte_limit_retries_only_the_unfinished_bucket() {
+    let map = map(256);
+    for key in 0..100 {
+        map.pin().insert(key, key);
+    }
+    let mut cursor = super::raw::SnapshotCursor::Logical(0);
+    let mut visits = 0;
+    let mut saved = BTreeSet::new();
+    while map.pin().snapshot_page(&mut cursor, 512, |key, _| {
+        visits += 1;
+        // The first visit fills the output page. Revisited entries carry
+        // their mark and take no space on the next page.
+        !saved.insert(*key)
+    }) {}
+    assert_eq!(saved.len(), 100);
+    assert_eq!(visits, 200);
+}

@@ -1,14 +1,13 @@
-use crate::mocha::{EntrySnapshot, ExpirePolicy, MochaOperation};
+use super::snapshot_support::{self, SnapshotRun};
+use crate::mocha::{ExpirePolicy, MochaOperation};
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::raft::types::core::mocha::cas::ComputedWrite;
 use crate::raft::types::core::mocha::core::{MyCache, MyValue, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request};
+use crate::raft::types::core::mocha::request_handler::do_request;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::structure::hll::RedisHll;
 use crate::raft::types::core::value_object::ValueObject;
-use crate::raft::types::entry::base_operation::{BaseOperation, InsertReq};
-use crate::raft::types::entry::request::{AtomicRequest, Operation};
-use crate::utils::OptionalU64;
+use crate::raft::types::entry::request::Operation;
 use bytes::Bytes;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -54,68 +53,23 @@ fn apply(cache: &MyCache, operation: Operation) -> Value {
     do_request(cache, operation, &mut update, true)
 }
 
-fn snapshot(cache: &MyCache, args: &[&str]) -> (Value, Vec<AtomicRequest>) {
-    let mut queue = Vec::new();
-    // The manually seeded live entries below use revisions no greater than 3.
-    let mut revision = 3;
-    let mut update_type = UpdateType::Snapshot {
-        queue: &mut queue,
-        revision: &mut revision,
-    };
-    let mut update = Update {
-        effects: None,
-        waiters: None,
-        db_number: DB,
-        write_clock: cache.set_write_clock(CLOCK),
-        update_type: &mut update_type,
-    };
-    let response = do_request(cache, request(args), &mut update, true);
-    (response, queue)
+fn during(cache: &MyCache, snapshot: &mut SnapshotRun<'_>, args: &[&str]) -> Value {
+    snapshot_support::apply(cache, request(args), DB, CLOCK, Some(snapshot))
 }
 
-fn replay(cache: &MyCache, queue: &[AtomicRequest]) {
-    // Exercise the persisted representation, after any subsequent live writes.
-    let bytes = bincode2::serialize(queue).unwrap();
-    let queue: Vec<AtomicRequest> = bincode2::deserialize(&bytes).unwrap();
-    for atomic in queue {
-        assert_eq!(atomic.db_number, DB);
-        assert_eq!(atomic.write_clock, CLOCK);
-        assert!(matches!(
-            &atomic.request,
-            BaseOperation::Insert(_) | BaseOperation::Del(_)
-        ));
-        let mut update_type = UpdateType::CAS {
-            expected_revision: atomic.expected_revision,
-            revision: atomic.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: atomic.db_number,
-            write_clock: cache.set_write_clock(atomic.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(cache, atomic.request, &mut update);
-    }
-    assert_eq!(cache.databases[0].mocha.len(), 0);
-}
-
-fn seed(cache: &MyCache, key: &str, value: ValueObject, expires_at: u64, version: u64) {
-    if version == 0 {
-        return;
-    }
-    // Model an entry observed by a full scan, including its local revision.
+fn seed(cache: &MyCache, key: &str, value: ValueObject, expires_at: u64) {
     cache.set_write_clock(CLOCK);
-    cache.databases[DB as usize].mocha.insert_snapshot(
-        Bytes::copy_from_slice(key.as_bytes()),
-        EntrySnapshot {
-            value: MyValue {
-                version,
-                data: value,
-            },
-            expire_at: (expires_at != 0).then_some(expires_at),
-        },
-    );
+    let key = Bytes::copy_from_slice(key.as_bytes());
+    let mocha = &cache.databases[DB as usize].mocha;
+    if expires_at == 0 {
+        mocha.insert_persistent(key, MyValue::new(value));
+    } else {
+        mocha.insert_absolute(key, MyValue::new(value), expires_at);
+    }
+}
+
+fn entry(cache: &MyCache, key: &str) -> Option<crate::mocha::EntrySnapshot<MyValue>> {
+    cache.databases[DB as usize].mocha.get_entry(key.as_bytes())
 }
 
 fn string(value: &str) -> ValueObject {
@@ -147,23 +101,8 @@ fn expected_members(values: &[&str]) -> HashSet<Bytes> {
         .collect()
 }
 
-fn insert_record<'a>(
-    queue: &'a [AtomicRequest],
-    index: usize,
-    key: &str,
-    expected_revision: Option<u64>,
-) -> &'a InsertReq {
-    assert_eq!(queue[index].expected_revision.get(), expected_revision);
-    assert!(queue[index].version > expected_revision.unwrap_or(0));
-    let BaseOperation::Insert(insert) = &queue[index].request else {
-        panic!("expected a concrete INSERT");
-    };
-    assert_eq!(insert.key.as_ref(), key.as_bytes());
-    insert
-}
-
-#[test]
-fn all_set_stores_record_frozen_results_and_replay_without_sources() {
+#[tokio::test]
+async fn all_set_stores_preserve_the_original_destination_and_sources() {
     for (command, expected) in [
         ("SUNIONSTORE", vec!["a", "b", "c"]),
         ("SINTERSTORE", vec!["b"]),
@@ -172,57 +111,58 @@ fn all_set_stores_record_frozen_results_and_replay_without_sources() {
         let cache = MyCache::new(2).unwrap();
         apply(&cache, request(&["SADD", "left", "a", "b"]));
         apply(&cache, request(&["SADD", "right", "b", "c"]));
-        seed(&cache, "dest", string("old destination"), EXPIRES_AT, 3);
-        let (response, queue) = snapshot(&cache, &[command, "dest", "left", "right"]);
+        seed(&cache, "dest", string("old destination"), EXPIRES_AT);
+        let mut snapshot = SnapshotRun::begin(&cache);
+        let response = during(&cache, &mut snapshot, &[command, "dest", "left", "right"]);
         assert_eq!(
             response.encode(),
             format!(":{}\r\n", expected.len()).as_bytes()
         );
-        assert_eq!(queue.len(), 1, "{command}");
         let expected = expected_members(&expected);
-        assert_eq!(
-            members(&insert_record(&queue, 0, "dest", Some(3)).value),
-            expected
-        );
-        assert_eq!(insert_record(&queue, 0, "dest", Some(3)).expires_at, 0);
-
-        // Sets use shared mutable storage: this must not alter the saved INSERT.
-        apply(
-            &cache,
-            request(&["SADD", "dest", "later-destination-member"]),
-        );
-        apply(&cache, request(&["SADD", "left", "later-source-member"]));
-        seed(&cache, "right", string("now the wrong type"), 0, 1);
-        assert_eq!(
-            members(&insert_record(&queue, 0, "dest", Some(3)).value),
-            expected,
-            "{command} payload changed after SADD"
-        );
-
-        let restored = MyCache::new(2).unwrap();
-        seed(&restored, "dest", string("old destination"), EXPIRES_AT, 3);
-        seed(
-            &restored,
-            "left",
-            string("source observed later by snapshot"),
-            0,
-            1,
-        );
-        // The other source is absent from this mixed-time full snapshot.
-        replay(&restored, &queue);
-        replay(&restored, &queue);
-        let dest = restored.databases[DB as usize]
-            .mocha
-            .get_entry(b"dest".as_slice())
-            .unwrap();
-        assert_eq!(members(&dest.value.data), expected, "{command}");
-        assert_eq!(dest.value.version, queue[0].version);
+        let dest = entry(&cache, "dest").unwrap();
+        assert_eq!(members(&dest.value.data), expected);
         assert_eq!(dest.expire_at, None);
+        during(
+            &cache,
+            &mut snapshot,
+            &["SADD", "dest", "later-destination-member"],
+        );
+        during(
+            &cache,
+            &mut snapshot,
+            &["SADD", "left", "later-source-member"],
+        );
+        during(
+            &cache,
+            &mut snapshot,
+            &["SET", "right", "now the wrong type"],
+        );
+        let original = snapshot.restore_start().await;
+        assert_eq!(bytes_at(&original, "dest").as_ref(), b"old destination");
+        assert_eq!(
+            entry(&original, "dest").unwrap().expire_at,
+            Some(EXPIRES_AT)
+        );
+        assert_eq!(
+            members(&entry(&original, "left").unwrap().value.data),
+            expected_members(&["a", "b"])
+        );
+        assert_eq!(
+            members(&entry(&original, "right").unwrap().value.data),
+            expected_members(&["b", "c"])
+        );
+        let restored = snapshot.recover_at(0).await;
+        let mut after = expected;
+        after.insert("later-destination-member".into());
+        assert_eq!(
+            members(&entry(&restored, "dest").unwrap().value.data),
+            after
+        );
     }
 }
 
-#[test]
-fn empty_set_and_bitmap_results_record_versioned_deletes() {
+#[tokio::test]
+async fn empty_set_and_bitmap_results_delete_the_destination_after_the_cut() {
     for args in [
         vec!["SUNIONSTORE", "dest", "missing"],
         vec!["SINTERSTORE", "dest", "missing"],
@@ -230,54 +170,41 @@ fn empty_set_and_bitmap_results_record_versioned_deletes() {
         vec!["BITOP", "OR", "dest", "missing"],
     ] {
         let cache = MyCache::new(2).unwrap();
-        seed(&cache, "dest", string("old"), EXPIRES_AT, 3);
-        let (response, queue) = snapshot(&cache, &args);
-        assert_eq!(response.encode(), b":0\r\n");
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].expected_revision, OptionalU64::some(3));
-        assert!(queue[0].version > 3);
-        assert!(
-            matches!(&queue[0].request, BaseOperation::Del(del) if del.key.as_ref() == b"dest")
+        seed(&cache, "dest", string("old"), EXPIRES_AT);
+        let mut snapshot = SnapshotRun::begin(&cache);
+        assert_eq!(during(&cache, &mut snapshot, &args).encode(), b":0\r\n");
+        assert!(entry(&cache, "dest").is_none());
+        let original = snapshot.restore_start().await;
+        assert_eq!(bytes_at(&original, "dest").as_ref(), b"old");
+        assert_eq!(
+            entry(&original, "dest").unwrap().expire_at,
+            Some(EXPIRES_AT)
         );
-        let restored = MyCache::new(2).unwrap();
-        seed(&restored, "dest", string("old"), EXPIRES_AT, 3);
-        seed(&restored, "missing", string("source now exists"), 0, 1);
-        replay(&restored, &queue);
-        replay(&restored, &queue);
-        assert!(
-            restored.databases[DB as usize]
-                .mocha
-                .get_entry(b"dest".as_slice())
-                .is_none()
-        );
+        let restored = snapshot.recover_at(0).await;
+        assert!(entry(&restored, "dest").is_none());
     }
 }
 
-#[test]
-fn bitop_records_bytes_when_destination_is_also_a_source() {
+#[tokio::test]
+async fn bitop_preserves_both_inputs_when_destination_is_also_a_source() {
     let cache = MyCache::new(2).unwrap();
-    seed(&cache, "dest", string("A"), EXPIRES_AT, 3);
-    seed(&cache, "source", string("B"), 0, 1);
-    let (response, queue) = snapshot(&cache, &["BITOP", "OR", "dest", "dest", "source"]);
-    assert_eq!(response.encode(), b":1\r\n");
-    assert_eq!(queue.len(), 1);
-    assert_eq!(bytes_at(&cache, "dest").as_ref(), b"C");
-    assert_eq!(insert_record(&queue, 0, "dest", Some(3)).expires_at, 0);
-    seed(&cache, "source", string("changed"), 0, 1);
-    let restored = MyCache::new(2).unwrap();
-    seed(&restored, "dest", string("A"), EXPIRES_AT, 3);
-    replay(&restored, &queue);
-    replay(&restored, &queue);
-    assert_eq!(bytes_at(&restored, "dest").as_ref(), b"C");
-    assert_eq!(
-        restored.databases[DB as usize]
-            .mocha
-            .get_entry(b"dest".as_slice())
-            .unwrap()
-            .value
-            .version,
-        queue[0].version
+    seed(&cache, "dest", string("A"), EXPIRES_AT);
+    seed(&cache, "source", string("B"), 0);
+    let mut snapshot = SnapshotRun::begin(&cache);
+    let reply = during(
+        &cache,
+        &mut snapshot,
+        &["BITOP", "OR", "dest", "dest", "source"],
     );
+    assert_eq!(reply.encode(), b":1\r\n");
+    assert_eq!(bytes_at(&cache, "dest").as_ref(), b"C");
+    assert_eq!(entry(&cache, "dest").unwrap().expire_at, None);
+    during(&cache, &mut snapshot, &["SET", "source", "changed"]);
+    let original = snapshot.restore_start().await;
+    assert_eq!(bytes_at(&original, "dest").as_ref(), b"A");
+    assert_eq!(bytes_at(&original, "source").as_ref(), b"B");
+    let restored = snapshot.recover_at(0).await;
+    assert_eq!(bytes_at(&restored, "dest").as_ref(), b"C");
 }
 
 fn hll(values: &[&str]) -> ValueObject {
@@ -288,143 +215,113 @@ fn hll(values: &[&str]) -> ValueObject {
     ValueObject::String(hll.into_bytes())
 }
 
-#[test]
-fn pfmerge_records_merged_hll_and_preserves_destination_expiration() {
+#[tokio::test]
+async fn pfmerge_preserves_the_starting_hll_and_destination_expiration() {
     let cache = MyCache::new(2).unwrap();
-    seed(&cache, "dest", hll(&["one"]), EXPIRES_AT, 3);
-    seed(&cache, "source", hll(&["two", "three"]), 0, 1);
-    let (response, queue) = snapshot(&cache, &["PFMERGE", "dest", "source"]);
-    assert_eq!(response.encode(), b"+OK\r\n");
-    assert_eq!(queue.len(), 1);
-    assert_eq!(
-        insert_record(&queue, 0, "dest", Some(3)).expires_at,
-        EXPIRES_AT
-    );
+    seed(&cache, "dest", hll(&["one"]), EXPIRES_AT);
+    seed(&cache, "source", hll(&["two", "three"]), 0);
+    let mut snapshot = SnapshotRun::begin(&cache);
+    let reply = during(&cache, &mut snapshot, &["PFMERGE", "dest", "source"]);
+    assert_eq!(reply.encode(), b"+OK\r\n");
     let merged = bytes_at(&cache, "dest");
     assert_eq!(RedisHll::decode(&merged).unwrap().cardinality(), 3);
-    seed(&cache, "source", string("invalid HLL"), 0, 1);
-    let restored = MyCache::new(2).unwrap();
-    seed(&restored, "dest", hll(&["one"]), EXPIRES_AT, 3);
-    seed(&restored, "source", string("invalid HLL"), 0, 1);
-    replay(&restored, &queue);
-    replay(&restored, &queue);
+    during(&cache, &mut snapshot, &["SET", "source", "invalid HLL"]);
+    let original = snapshot.restore_start().await;
+    assert_eq!(
+        RedisHll::decode(&bytes_at(&original, "dest"))
+            .unwrap()
+            .cardinality(),
+        1
+    );
+    let restored = snapshot.recover_at(0).await;
     assert_eq!(bytes_at(&restored, "dest"), merged);
-    let dest = restored.databases[DB as usize]
-        .mocha
-        .get_entry(b"dest".as_slice())
-        .unwrap();
-    assert_eq!(dest.value.version, queue[0].version);
-    assert_eq!(dest.expire_at, Some(EXPIRES_AT));
+    assert_eq!(
+        entry(&restored, "dest").unwrap().expire_at,
+        Some(EXPIRES_AT)
+    );
 }
 
-#[test]
-fn rename_variants_record_ordered_delete_and_insert_with_independent_versions() {
-    for (command, destination_version, reply) in [
-        ("RENAME", 3, b"+OK\r\n".as_slice()),
-        ("RENAMENX", 0, b":1\r\n".as_slice()),
+#[tokio::test]
+async fn rename_variants_preserve_both_keys_and_ttl_at_the_cut() {
+    for (command, replace, reply) in [
+        ("RENAME", true, b"+OK\r\n".as_slice()),
+        ("RENAMENX", false, b":1\r\n".as_slice()),
     ] {
         let cache = MyCache::new(2).unwrap();
-        seed(&cache, "source", string("original source"), EXPIRES_AT, 2);
-        seed(
-            &cache,
-            "dest",
-            string("old destination"),
-            0,
-            destination_version,
+        seed(&cache, "source", string("original source"), EXPIRES_AT);
+        if replace {
+            seed(&cache, "dest", string("old destination"), 0);
+        }
+        let mut snapshot = SnapshotRun::begin(&cache);
+        assert_eq!(
+            during(&cache, &mut snapshot, &[command, "source", "dest"]).encode(),
+            reply
         );
-        let (response, queue) = snapshot(&cache, &[command, "source", "dest"]);
-        assert_eq!(response.encode(), reply);
-        assert_eq!(queue.len(), 2);
-        assert_eq!(queue[0].expected_revision, OptionalU64::some(2));
-        assert!(queue[0].version > 2);
-        assert!(
-            matches!(&queue[0].request, BaseOperation::Del(del) if del.key.as_ref() == b"source")
-        );
-        let expected_destination = (destination_version != 0).then_some(destination_version);
-        let insert = insert_record(&queue, 1, "dest", expected_destination);
-        assert!(queue[1].version > queue[0].version);
-        assert_eq!(insert.expires_at, EXPIRES_AT);
-        assert!(
-            cache.databases[DB as usize]
-                .mocha
-                .get_entry(b"source".as_slice())
-                .is_none()
-        );
+        assert!(entry(&cache, "source").is_none());
         assert_eq!(bytes_at(&cache, "dest").as_ref(), b"original source");
-
-        let restored = MyCache::new(2).unwrap();
-        // This source is from after the rename; its CAS delete must be skipped.
-        seed(
-            &restored,
-            "source",
-            string("newer source"),
-            0,
-            queue[1].version + 1,
+        during(&cache, &mut snapshot, &["SET", "source", "newer source"]);
+        let original = snapshot.restore_start().await;
+        assert_eq!(bytes_at(&original, "source").as_ref(), b"original source");
+        assert_eq!(
+            entry(&original, "source").unwrap().expire_at,
+            Some(EXPIRES_AT)
         );
-        seed(
-            &restored,
-            "dest",
-            string("old destination"),
-            0,
-            destination_version,
-        );
-        replay(&restored, &queue);
-        replay(&restored, &queue);
+        assert_eq!(entry(&original, "dest").is_some(), replace);
+        if replace {
+            assert_eq!(bytes_at(&original, "dest").as_ref(), b"old destination");
+        }
+        let restored = snapshot.recover_at(0).await;
         assert_eq!(bytes_at(&restored, "source").as_ref(), b"newer source");
         assert_eq!(bytes_at(&restored, "dest").as_ref(), b"original source");
-        let dest = restored.databases[DB as usize]
-            .mocha
-            .get_entry(b"dest".as_slice())
-            .unwrap();
-        assert_eq!(dest.value.version, queue[1].version);
-        assert_eq!(dest.expire_at, Some(EXPIRES_AT));
+        assert_eq!(
+            entry(&restored, "dest").unwrap().expire_at,
+            Some(EXPIRES_AT)
+        );
     }
 }
 
 #[test]
-fn rename_errors_and_noops_do_not_enqueue_or_modify_keys() {
+fn rename_errors_and_noops_preserve_keys_during_snapshots() {
     for command in ["RENAME", "RENAMENX"] {
         let cache = MyCache::new(2).unwrap();
-        seed(&cache, "dest", string("original"), EXPIRES_AT, 3);
+        seed(&cache, "dest", string("original"), EXPIRES_AT);
+        let mut snapshot = SnapshotRun::begin(&cache);
+        let old = snapshot.state();
         for args in [
             [command, "missing", "dest"],
             [command, "missing", "missing"],
         ] {
-            let (response, queue) = snapshot(&cache, &args);
+            let response = during(&cache, &mut snapshot, &args);
             assert!(matches!(response, Value::Error(error) if error.contains("no such key")));
-            assert!(queue.is_empty());
+            assert_eq!(snapshot.state(), old);
         }
-        let (response, queue) = snapshot(&cache, &[command, "dest", "dest"]);
+        let response = during(&cache, &mut snapshot, &[command, "dest", "dest"]);
         let reply = if command == "RENAME" {
             b"+OK\r\n".as_slice()
         } else {
             b":0\r\n".as_slice()
         };
         assert_eq!(response.encode(), reply);
-        assert!(
-            queue.is_empty(),
-            "same-key {command} must not modify its version"
-        );
+        assert_eq!(snapshot.state(), old);
         let dest = cache.databases[DB as usize]
             .mocha
             .get_entry(b"dest".as_slice())
             .unwrap();
-        assert_eq!(dest.value.version, 3);
         assert_eq!(dest.expire_at, Some(EXPIRES_AT));
         assert_eq!(bytes_at(&cache, "dest").as_ref(), b"original");
     }
     let cache = MyCache::new(2).unwrap();
-    seed(&cache, "source", string("source"), EXPIRES_AT, 2);
-    seed(&cache, "dest", string("dest"), 0, 3);
-    let (response, queue) = snapshot(&cache, &["RENAMENX", "source", "dest"]);
+    seed(&cache, "source", string("source"), EXPIRES_AT);
+    seed(&cache, "dest", string("dest"), 0);
+    let mut snapshot = SnapshotRun::begin(&cache);
+    let response = during(&cache, &mut snapshot, &["RENAMENX", "source", "dest"]);
     assert_eq!(response.encode(), b":0\r\n");
-    assert!(queue.is_empty());
     assert_eq!(bytes_at(&cache, "source").as_ref(), b"source");
     assert_eq!(bytes_at(&cache, "dest").as_ref(), b"dest");
 }
 
 #[test]
-fn invalid_source_types_do_not_write_or_enqueue_destinations() {
+fn invalid_source_types_preserve_destinations_during_snapshots() {
     for args in [
         vec!["SUNIONSTORE", "dest", "missing", "invalid"],
         vec!["SINTERSTORE", "dest", "missing", "invalid"],
@@ -433,24 +330,23 @@ fn invalid_source_types_do_not_write_or_enqueue_destinations() {
         vec!["BITOP", "OR", "dest", "missing", "invalid-set"],
     ] {
         let cache = MyCache::new(2).unwrap();
-        seed(&cache, "dest", string("original"), EXPIRES_AT, 3);
-        seed(&cache, "invalid", string("not a set or HLL"), 0, 1);
+        seed(&cache, "dest", string("original"), EXPIRES_AT);
+        seed(&cache, "invalid", string("not a set or HLL"), 0);
         apply(&cache, request(&["SADD", "invalid-set", "member"]));
-        let (response, queue) = snapshot(&cache, &args);
+        let mut snapshot = SnapshotRun::begin(&cache);
+        let response = during(&cache, &mut snapshot, &args);
         assert!(matches!(response, Value::Error(_)));
-        assert!(queue.is_empty());
         assert_eq!(bytes_at(&cache, "dest").as_ref(), b"original");
         let dest = cache.databases[DB as usize]
             .mocha
             .get_entry(b"dest".as_slice())
             .unwrap();
-        assert_eq!(dest.value.version, 3);
         assert_eq!(dest.expire_at, Some(EXPIRES_AT));
     }
 }
 
-#[test]
-fn new_mutable_destinations_do_not_share_storage_with_snapshot_inserts() {
+#[tokio::test]
+async fn writes_to_a_new_mutable_destination_preserve_the_old_source() {
     for command in ["SUNIONSTORE", "RENAME", "RENAMENX"] {
         let cache = MyCache::new(2).unwrap();
         apply(&cache, request(&["SADD", "source", "original"]));
@@ -459,26 +355,25 @@ fn new_mutable_destinations_do_not_share_storage_with_snapshot_inserts() {
         } else {
             vec![command, "source", "dest"]
         };
-        let (_, queue) = snapshot(&cache, &args);
-        let insert_index = queue.len() - 1;
+        let mut snapshot = SnapshotRun::begin(&cache);
+        during(&cache, &mut snapshot, &args);
         let expected = expected_members(&["original"]);
         assert_eq!(
-            members(&insert_record(&queue, insert_index, "dest", None).value),
+            members(&entry(&cache, "dest").unwrap().value.data),
             expected
         );
-        apply(&cache, request(&["SADD", "dest", "later"]));
+        during(&cache, &mut snapshot, &["SADD", "dest", "later"]);
+        let start = snapshot.restore_start().await;
         assert_eq!(
-            members(&insert_record(&queue, insert_index, "dest", None).value),
-            expected,
-            "{command} shared its new destination with the snapshot queue"
+            members(&entry(&start, "source").unwrap().value.data),
+            expected
         );
-        let restored = MyCache::new(2).unwrap();
-        replay(&restored, &queue);
-        let dest = restored.databases[DB as usize]
-            .mocha
-            .get_entry(b"dest".as_slice())
-            .unwrap();
-        assert_eq!(members(&dest.value.data), expected);
+        assert!(entry(&start, "dest").is_none());
+        let restored = snapshot.recover_at(0).await;
+        assert_eq!(
+            members(&entry(&restored, "dest").unwrap().value.data),
+            expected_members(&["original", "later"])
+        );
     }
 }
 
@@ -512,15 +407,10 @@ fn normal_rename_moves_existing_container_without_cloning_its_contents() {
     }
 }
 
-#[test]
-fn computed_ttl_is_recorded_as_an_absolute_expiration() {
+#[tokio::test]
+async fn computed_ttl_is_saved_as_an_absolute_expiration() {
     let cache = MyCache::new(2).unwrap();
-    let mut queue = Vec::new();
-    let mut revision = 0;
-    let mut update_type = UpdateType::Snapshot {
-        queue: &mut queue,
-        revision: &mut revision,
-    };
+    let mut update_type = UpdateType::None;
     let mut update = Update {
         effects: None,
         waiters: None,
@@ -538,13 +428,7 @@ fn computed_ttl_is_recorded_as_an_absolute_expiration() {
         }],
         &mut update,
     );
-    assert_eq!(queue.len(), 1);
-    assert_eq!(
-        insert_record(&queue, 0, "dest", None).expires_at,
-        CLOCK + 25
-    );
-    let restored = MyCache::new(2).unwrap();
-    replay(&restored, &queue);
+    let restored = SnapshotRun::begin(&cache).restore_start().await;
     for cache in [&cache, &restored] {
         let dest = cache.databases[DB as usize]
             .mocha
@@ -561,37 +445,18 @@ fn computed_ttl_is_recorded_as_an_absolute_expiration() {
     }
 }
 
-#[test]
-fn snapshot_replays_collection_removal_with_versioned_cas() {
+#[tokio::test]
+async fn collection_removal_preserves_the_starting_members() {
     let cache = MyCache::new(2).unwrap();
     apply(&cache, request(&["SADD", "set", "member"]));
-    let (response, queue) = snapshot(&cache, &["SREM", "set", "member"]);
+    let mut snapshot = SnapshotRun::begin(&cache);
+    let response = during(&cache, &mut snapshot, &["SREM", "set", "member"]);
     assert_eq!(response.encode(), b":1\r\n");
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue[0].expected_revision, OptionalU64::some(0));
-    assert!(queue[0].version > 0);
-    assert!(matches!(&queue[0].request, BaseOperation::SRem(_)));
-
-    let restored = MyCache::new(2).unwrap();
-    apply(&restored, request(&["SADD", "set", "member"]));
-    for atomic in &queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: atomic.expected_revision,
-            revision: atomic.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: atomic.db_number,
-            write_clock: restored.set_write_clock(atomic.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(&restored, atomic.request.clone(), &mut update);
-    }
-    assert!(
-        restored.databases[DB as usize]
-            .mocha
-            .get_entry(b"set".as_slice())
-            .is_none()
+    let start = snapshot.restore_start().await;
+    assert_eq!(
+        members(&entry(&start, "set").unwrap().value.data),
+        expected_members(&["member"])
     );
+    let restored = snapshot.recover_at(0).await;
+    assert!(entry(&restored, "set").is_none());
 }

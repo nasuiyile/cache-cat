@@ -35,7 +35,9 @@ impl Command for SaveCommand {
         // Take a snapshot
         let mut receiver = server.app.state_machine.data.snapshot_message.subscribe();
         server.app.cluster.trigger_snapshot().await?;
-        let _ = receiver.recv().await;
-        Ok(Value::ok())
+        match receiver.recv().await {
+            Ok(Ok(())) => Ok(Value::ok()),
+            Ok(Err(_)) | Err(_) => Err(ProtocolError::response("ERR snapshot failed").into()),
+        }
     }
 }

@@ -97,7 +97,7 @@ impl<K: std::hash::Hash + Eq, V, S: std::hash::BuildHasher> HashMap<K, V, S> {
 use parking_lot::Mutex;
 use std::hash::{BuildHasher, Hash};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::{hint, panic, ptr};
 
 use self::alloc::{RawTable, Table};
@@ -135,8 +135,24 @@ pub struct HashMap<K, V, S> {
     pub hasher: S,
 }
 
+// Table addresses can be reused between snapshot pages. Give each allocation
+// an identity so a short-lived guard can safely resume the physical iterator.
+static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+pub(crate) enum SnapshotCursor {
+    #[default]
+    Start,
+    Physical {
+        table_id: u64,
+        index: usize,
+    },
+    Logical(u64),
+}
+
 /// Resize state for the hash-table.
 pub struct State<T> {
+    table_id: u64,
     /// The next table used for resizing.
     pub next: AtomicPtr<RawTable<T>>,
 
@@ -163,6 +179,9 @@ pub struct State<T> {
 impl<T> Default for State<T> {
     fn default() -> State<T> {
         State {
+            table_id: NEXT_TABLE_ID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("table identity exhausted"),
             next: AtomicPtr::new(ptr::null_mut()),
             allocating: Mutex::new(()),
             copied: AtomicUsize::new(0),
@@ -407,14 +426,36 @@ where
     /// call. Hashing and this extra lookup are confined to the scan path.
     pub fn scan(
         &self,
-        mut cursor: u64,
+        cursor: u64,
         count: usize,
         mut visit: impl FnMut(&K, &V),
         guard: &impl VerifiedGuard,
     ) -> u64 {
+        self.scan_until(
+            cursor,
+            count,
+            |key, value| {
+                visit(key, value);
+                true
+            },
+            guard,
+        )
+        .unwrap_or(0)
+    }
+
+    // A snapshot may reach its byte limit inside a collision group. Resume
+    // that bucket, not the whole page. Some(0) retries the very first bucket;
+    // None marks exhaustion. Redis SCAN always visits complete groups.
+    fn scan_until(
+        &self,
+        mut cursor: u64,
+        count: usize,
+        mut visit: impl FnMut(&K, &V) -> bool,
+        guard: &impl VerifiedGuard,
+    ) -> Option<u64> {
         let root = self.root(guard);
         if root.raw.is_null() {
-            return 0;
+            return None;
         }
 
         // Freeze the frontier before visiting entries. A visitor (or another
@@ -433,7 +474,7 @@ where
         // returning zero. This scan-only fallback costs O(allocated slots) for
         // an empty allocated map and adds no bookkeeping to point operations.
         if self.len() == 0 && self.scan_tables_are_empty(root, last, guard) {
-            return 0;
+            return None;
         }
 
         let count = count.max(1);
@@ -476,7 +517,9 @@ where
                                     };
                                     if let Some((key, value)) = current {
                                         visited = visited.saturating_add(1);
-                                        visit(key, value);
+                                        if !visit(key, value) {
+                                            return Some(cursor);
+                                        }
                                     }
                                 }
                             }
@@ -507,7 +550,7 @@ where
                 break;
             }
         }
-        cursor
+        (cursor != 0).then_some(cursor)
     }
 
     fn scan_tables_are_empty(
@@ -1461,6 +1504,57 @@ where
             //
             // Complete the resize and retry in the new table.
             table = self.help_copy(true, &table, guard);
+        }
+    }
+
+    /// The common case is a short linear walk without rehashing any keys.
+    /// On migration switch permanently to the resize-safe logical scan. It
+    /// can revisit keys; the snapshot's write barrier deduplicates them.
+    pub(crate) fn snapshot_page(
+        &self,
+        cursor: &mut SnapshotCursor,
+        count: usize,
+        mut visit: impl FnMut(&K, &V) -> bool,
+        guard: &impl VerifiedGuard,
+    ) -> bool {
+        let table = self.root(guard);
+        if table.raw.is_null() {
+            return false;
+        }
+        let id = table.state().table_id;
+        let index = match *cursor {
+            SnapshotCursor::Start => Some(0),
+            SnapshotCursor::Physical { table_id, index } if table_id == id => Some(index),
+            _ => None,
+        };
+        if let Some(i) = index
+            && table.next_table().is_none()
+        {
+            let mut iter = Iter { i, table, guard };
+            for _ in 0..count {
+                let Some((key, value)) = iter.next() else {
+                    return false;
+                };
+                if !visit(key, value) {
+                    break;
+                }
+            }
+            *cursor = SnapshotCursor::Physical {
+                table_id: id,
+                index: iter.i,
+            };
+            return iter.i < table.len();
+        }
+
+        let start = match *cursor {
+            SnapshotCursor::Logical(start) => start,
+            _ => 0,
+        };
+        if let Some(next) = self.scan_until(start, count, visit, guard) {
+            *cursor = SnapshotCursor::Logical(next);
+            true
+        } else {
+            false
         }
     }
 

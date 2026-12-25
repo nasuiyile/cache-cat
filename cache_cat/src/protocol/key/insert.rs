@@ -13,12 +13,7 @@ impl ComputeCommand for InsertReq {
     }
 
     fn into_base_op(self) -> BaseOperation {
-        // Only called when recording a snapshot operation. The live cache and
-        // the queued INSERT must not share mutable containers.
-        BaseOperation::Insert(InsertReq {
-            value: self.value.snapshot_clone(),
-            ..self
-        })
+        BaseOperation::Insert(self)
     }
 
     fn mutate(
@@ -31,7 +26,6 @@ impl ComputeCommand for InsertReq {
         } else {
             ExpirePolicy::Absolute(self.expires_at)
         };
-        // Version assignment is centralized in MyCache::execute_compute.
         let new_value = MyValue::new(self.value);
         (
             MochaOperation::Insert {

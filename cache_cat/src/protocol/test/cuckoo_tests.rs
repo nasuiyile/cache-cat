@@ -2,20 +2,19 @@
 //! compare whole filters between replicas and across snapshot replay, not just
 //! replies.
 
+use super::snapshot_support::SnapshotRun;
 use crate::error::ProtocolError;
 use crate::protocol::lua::eval::EvalParams;
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::protocol::transaction::{QueuedOperation, exec::ExecParams};
-use crate::raft::types::core::mocha::core::{MyCache, MyValue, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request, read_request};
+use crate::raft::types::core::mocha::core::{MyCache, MyValue};
+use crate::raft::types::core::mocha::request_handler::read_request;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
 use crate::raft::types::core::value_object::ValueObject;
-use crate::raft::types::entry::base_operation::BaseOperation;
-use crate::raft::types::entry::request::{AtomicRequest, Operation, RedisOperation, Request};
+use crate::raft::types::entry::request::{Operation, RedisOperation};
 use bytes::Bytes;
 use parking_lot::RwLock;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,24 +38,9 @@ fn apply(
     cache: &MyCache,
     operation: Operation,
     clock: u64,
-    snapshot: Option<(&mut Vec<AtomicRequest>, &mut u64)>,
+    run: Option<&mut SnapshotRun<'_>>,
 ) -> Value {
-    // The request must survive the encoding the Raft log uses.
-    let request = Request::new(clock, 0, operation);
-    let request: Request = bincode2::deserialize(&bincode2::serialize(&request).unwrap()).unwrap();
-    let (clock, db_number) = request.split_u64();
-    let mut update_type = match snapshot {
-        Some((queue, revision)) => UpdateType::Snapshot { queue, revision },
-        None => UpdateType::None,
-    };
-    let mut update = Update {
-        effects: None,
-        waiters: None,
-        db_number,
-        write_clock: cache.set_write_clock(clock),
-        update_type: &mut update_type,
-    };
-    do_request(cache, request.operation, &mut update, true)
+    super::snapshot_support::apply(cache, operation, 0, clock, run)
 }
 
 /// Run one client command: reads take the lease-read path, writes the log.
@@ -111,40 +95,6 @@ fn filter(cache: &MyCache, key: &str) -> Option<(Option<u64>, CuckooFilter)> {
         panic!("{key} is not a cuckoo filter");
     };
     Some((entry.expire_at, filter.read().clone()))
-}
-
-async fn dump(cache: &MyCache) -> Vec<u8> {
-    let mut bytes = Cursor::new(Vec::new());
-    cache.dump_cache_to_writer(&mut bytes).await.unwrap();
-    bytes.into_inner()
-}
-
-async fn restore(full: &[u8], queue: &[AtomicRequest], clock: u64) -> MyCache {
-    let cache = MyCache::new(2).unwrap();
-    cache.pause_expire_workers();
-    cache
-        .load_cache_from_reader(&mut Cursor::new(full))
-        .await
-        .unwrap();
-    let queue: Vec<AtomicRequest> =
-        bincode2::deserialize(&bincode2::serialize(queue).unwrap()).unwrap();
-    for delta in queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: delta.expected_revision,
-            revision: delta.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: delta.db_number,
-            write_clock: cache.set_write_clock(delta.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(&cache, delta.request, &mut update);
-    }
-    cache.set_write_clock(clock);
-    cache.resume_expire_workers();
-    cache
 }
 
 #[test]
@@ -264,9 +214,7 @@ fn cf_add_runs_inside_exec_and_lua() {
 
 #[test]
 fn cf_add_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica applies the log normally and changes filters in place; the
-    // other is in the snapshot `Start` phase and works on copies, which it
-    // drops whenever a command reports no change.
+    // Both replicas run the same writes while one captures a snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
     for cache in [&plain, &snapshotting] {
@@ -297,31 +245,30 @@ fn cf_add_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
         operations.push(vec!["CF.ADD".to_string(), "dup".into(), "same".into()]);
     }
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut full = 0;
     let mut refused = 0;
     for (step, args) in operations.iter().enumerate() {
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let clock = step as u64 + 1;
         let expected = text(apply(&plain, command(&args), clock, None));
-        let recorded = queue.len();
+        let recorded = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             command(&args),
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected, "{args:?}");
         match reply.as_str() {
-            ":1\r\n" => assert_eq!(queue.len(), recorded + 1),
+            ":1\r\n" => assert_ne!(run_snapshot.state(), recorded),
             "-Filter is full\r\n" => full += 1,
             MAX_EXPANSIONS => refused += 1,
             other => panic!("{args:?}: {other}"),
         }
-        // Refused commands leave no delta record.
+        // Refused commands preserve the complete filter.
         if reply != ":1\r\n" {
-            assert_eq!(queue.len(), recorded, "{args:?}");
+            assert_eq!(run_snapshot.state(), recorded, "{args:?}");
         }
     }
     assert!(full > 0);
@@ -336,7 +283,7 @@ fn cf_add_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
 }
 
 #[tokio::test]
-async fn cf_add_snapshot_cas_replays_every_scan_cut() {
+async fn cf_add_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -385,35 +332,28 @@ async fn cf_add_snapshot_cas_replays_every_scan_cut() {
         command(&["CF.ADD", "kept", "last"]),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for operation in operations {
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
-        cuts.push(dump(&cache).await);
     }
 
-    // Each CF.ADD is recorded as itself, inside EXEC and Lua as well.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::CfAdd(_)))
-        .count();
-    assert_eq!(recorded, 1 + 40 + 300 + 2 + 125 + 2);
-    assert_eq!(queue.len(), recorded + 1);
-
-    // A refused CF.ADD leaves no record and takes no revision.
-    let before = (queue.len(), revision);
     for key in ["full", "text"] {
-        apply(&cache, command(&["SET", "text", "value"]), tick(), None);
+        apply(
+            &cache,
+            command(&["SET", "text", "value"]),
+            tick(),
+            Some(&mut run_snapshot),
+        );
+        let before = run_snapshot.state();
         let reply = apply(
             &cache,
             command(&["CF.ADD", key, "more"]),
             tick(),
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         );
         assert!(matches!(reply, Value::Error(_)), "{reply:?}");
-        assert_eq!((queue.len(), revision), before);
+        assert_eq!(run_snapshot.state(), before);
     }
 
     let keys = ["kept", "fresh", "full", "absent"];
@@ -425,8 +365,8 @@ async fn cf_add_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(expected[1].as_ref().unwrap().1.num_items(), 1);
     assert_eq!(expected[2].as_ref().unwrap().1.filter_count(), 32);
     assert_eq!(expected[3], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| filter(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -541,16 +481,12 @@ fn cf_exists_inside_exec_and_lua_sees_the_writes_before_it() {
 }
 
 #[tokio::test]
-async fn cf_exists_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
-    // One replica applies the log normally; the other is in the snapshot
-    // `Start` phase, where each CF.ADD publishes a changed copy of the filter
-    // that the next lookup has to read.
+async fn cf_exists_in_the_log_agrees_on_replicas_without_changing_data() {
+    // Each lookup must see earlier additions during a snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
-    let full = dump(&snapshotting).await;
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut added = 0;
     let mut clock = 0;
     for step in 0..2000 {
@@ -563,17 +499,20 @@ async fn cf_exists_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record()
             clock,
             None,
         ));
-        let recorded = queue.len();
+        let recorded = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             eval(ADD_ONCE, &["cf"], &[&item]),
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected, "{item}");
-        // The lookup is not recorded; the CF.ADD it allowed is.
         let wrote = usize::from(reply == ":1\r\n");
-        assert_eq!(queue.len(), recorded + wrote, "{item}");
+        assert_eq!(
+            usize::from(run_snapshot.state() != recorded),
+            wrote,
+            "{item}"
+        );
         assert!(step < 1500 || wrote == 0, "{item}");
         added += wrote;
     }
@@ -584,28 +523,17 @@ async fn cf_exists_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record()
     assert_eq!(expected.1.num_items(), added as u64);
     assert!(expected.1.filter_count() > 1);
     assert_eq!(filter(&snapshotting, "cf").unwrap(), expected);
-    assert!(
-        queue
-            .iter()
-            .all(|delta| matches!(delta.request, BaseOperation::CfAdd(_)))
-    );
 
-    // Lookups alone take no record and no revision, and create no key.
-    let before = (queue.len(), revision);
+    // Lookups keep the stored data unchanged.
+    let before = run_snapshot.state();
     let lookups = exec(&[&["CF.EXISTS", "cf", "item:1"], &["CF.EXISTS", "none", "a"]]);
-    let reply = apply(
-        &snapshotting,
-        lookups,
-        clock + 1,
-        Some((&mut queue, &mut revision)),
-    );
+    let reply = apply(&snapshotting, lookups, clock + 1, Some(&mut run_snapshot));
     assert_eq!(reply.encode_proto(2), b"*2\r\n:1\r\n:0\r\n");
-    assert_eq!((queue.len(), revision), before);
+    assert_eq!(run_snapshot.state(), before);
     assert_eq!(filter(&snapshotting, "none"), None);
 
-    // The snapshot taken before these writes plus the records gives the live
-    // filter, so replay does not need the lookups.
-    let restored = restore(&full, &queue, clock).await;
+    // Replay the original Raft requests after loading the initial filter.
+    let restored = run_snapshot.recover_at(0).await;
     assert_eq!(filter(&restored, "cf").unwrap(), expected);
 }
 
@@ -645,12 +573,11 @@ fn cf_exists_never_observes_an_insert_in_progress() {
             });
         }
 
-        // The second half runs in the snapshot `Start` phase, where an insert
-        // changes a copy and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // Start a snapshot halfway through the writes.
+        let mut run_snapshot = None;
         for (step, insert) in inserts.into_iter().enumerate() {
-            let snapshot = (step >= 2000).then_some((&mut queue, &mut revision));
+            let snapshot = (step >= 2000)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let reply = apply(&cache, insert, 2_000 + step as u64, snapshot);
             assert_eq!(text(reply), ":1\r\n", "{step}");
         }
@@ -794,9 +721,7 @@ fn cf_del_runs_inside_exec_and_lua() {
 
 #[test]
 fn cf_del_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica deletes and compacts in place; the other is in the snapshot
-    // `Start` phase and works on copies, which it drops whenever a command
-    // reports no change.
+    // Both replicas delete and compact filters while one captures a snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
 
@@ -818,27 +743,24 @@ fn cf_del_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
         }
     }
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let (mut misses, mut not_found, mut widest) = (0, 0, 0);
     for (step, args) in operations.iter().enumerate() {
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let clock = step as u64 + 1;
         let expected = text(apply(&plain, command(&args), clock, None));
-        let recorded = (queue.len(), revision);
+        let recorded = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             command(&args),
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected, "{args:?}");
         match reply.as_str() {
-            // Every change is recorded as the command that made it.
-            ":1\r\n" => assert_eq!(queue.len(), recorded.0 + 1, "{args:?}"),
-            // A deletion that found nothing leaves no record and no revision.
+            ":1\r\n" => assert_ne!(run_snapshot.state(), recorded, "{args:?}"),
             ":0\r\n" | NOT_FOUND => {
-                assert_eq!((queue.len(), revision), recorded, "{args:?}");
+                assert_eq!(run_snapshot.state(), recorded, "{args:?}");
                 misses += usize::from(reply == ":0\r\n");
                 not_found += usize::from(reply == NOT_FOUND);
             }
@@ -857,7 +779,7 @@ fn cf_del_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
 }
 
 #[tokio::test]
-async fn cf_del_snapshot_cas_replays_every_scan_cut() {
+async fn cf_del_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -908,37 +830,49 @@ async fn cf_del_snapshot_cas_replays_every_scan_cut() {
         (eval(delete_range, &["kept"], &["701", "1400"]), 700),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     let mut deletions = 0;
     for (operation, deleted) in operations {
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert!(!matches!(reply, Value::Error(_)), "{reply:?}");
+        if deleted > 0 {
+            match reply {
+                Value::Integer(n) => assert_eq!(n, deleted),
+                Value::Boolean(success) => assert_eq!(i64::from(success), deleted),
+                Value::Array(Some(replies)) => assert_eq!(
+                    replies
+                        .iter()
+                        .map(|v| match v {
+                            Value::Integer(n) => *n,
+                            Value::Boolean(success) => i64::from(*success),
+                            _ => panic!("{v:?}"),
+                        })
+                        .sum::<i64>(),
+                    deleted
+                ),
+                _ => panic!("{reply:?}"),
+            }
+        }
         deletions += deleted;
-        cuts.push(dump(&cache).await);
     }
 
-    // Each successful CF.DEL is recorded as itself, inside EXEC and Lua as well.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::CfDel(_)))
-        .count();
-    assert_eq!(recorded, deletions);
-    assert_eq!(queue.len(), recorded + 3);
-
-    // A CF.DEL that deletes nothing leaves no record and takes no revision.
-    apply(&cache, command(&["SET", "text", "value"]), tick(), None);
-    let before = (queue.len(), revision);
+    assert_eq!(deletions, 1405);
+    apply(
+        &cache,
+        command(&["SET", "text", "value"]),
+        tick(),
+        Some(&mut run_snapshot),
+    );
+    let before = run_snapshot.state();
     for (key, expected) in [("kept", ":0\r\n"), ("none", NOT_FOUND), ("text", NOT_FOUND)] {
         let reply = apply(
             &cache,
             command(&["CF.DEL", key, "old:0"]),
             tick(),
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         );
         assert_eq!(text(reply), expected, "{key}");
-        assert_eq!((queue.len(), revision), before, "{key}");
+        assert_eq!(run_snapshot.state(), before, "{key}");
     }
 
     let keys = ["kept", "gone", "none"];
@@ -949,8 +883,8 @@ async fn cf_del_snapshot_cas_replays_every_scan_cut() {
     assert_eq!((kept.num_items(), kept.filter_count()), (100, 1));
     assert_eq!(expected[1].as_ref().unwrap().1.num_items(), 0);
     assert_eq!(expected[2], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| filter(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -999,12 +933,11 @@ fn cf_exists_never_observes_a_delete_or_compaction_in_progress() {
             });
         }
 
-        // The second half runs in the snapshot `Start` phase, where a deletion
-        // changes a copy and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // Start a snapshot halfway through the writes.
+        let mut run_snapshot = None;
         for (step, deletion) in deletions.into_iter().enumerate() {
-            let snapshot = (step >= 1500).then_some((&mut queue, &mut revision));
+            let snapshot = (step >= 1500)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let reply = apply(&cache, deletion, 2_000 + step as u64, snapshot);
             assert_eq!(text(reply), ":1\r\n", "{step}");
         }
@@ -1139,22 +1072,18 @@ fn cf_count_inside_exec_and_lua_sees_the_writes_before_it() {
 }
 
 #[tokio::test]
-async fn cf_count_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
+async fn cf_count_in_the_log_agrees_on_replicas_without_changing_data() {
     // Stores an item until the filter reports two copies of it. The count
     // includes other items with the same fingerprint and bucket, so it decides
     // which commands write and has to be the same on every replica.
     const TOP_UP: &str = "local copies = redis.call('CF.COUNT', KEYS[1], ARGV[1]) \
                           if copies < 2 then redis.call('CF.ADD', KEYS[1], ARGV[1]) end \
                           return copies";
-    // One replica applies the log normally; the other is in the snapshot
-    // `Start` phase, where each CF.ADD publishes a changed copy of the filter
-    // that the next count has to read.
+    // Each count must see earlier additions during a snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
-    let full = dump(&snapshotting).await;
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut written = 0;
     let mut shared = 0;
     let mut clock = 0;
@@ -1163,17 +1092,20 @@ async fn cf_count_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() 
         let item = format!("item:{}", step % 1000);
         clock += 1;
         let expected = integer(apply(&plain, eval(TOP_UP, &["cf"], &[&item]), clock, None));
-        let recorded = queue.len();
+        let recorded = run_snapshot.state();
         let copies = integer(apply(
             &snapshotting,
             eval(TOP_UP, &["cf"], &[&item]),
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(copies, expected, "{item}");
-        // The count is not recorded; the CF.ADD it allowed is.
         let wrote = usize::from(copies < 2);
-        assert_eq!(queue.len(), recorded + wrote, "{item}");
+        assert_eq!(
+            usize::from(run_snapshot.state() != recorded),
+            wrote,
+            "{item}"
+        );
         assert!(step < 2000 || wrote == 0, "{item}");
         written += wrote;
         shared += usize::from(copies > step / 1000);
@@ -1184,28 +1116,17 @@ async fn cf_count_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() 
     assert_eq!(expected.1.num_items(), written as u64);
     assert!(expected.1.filter_count() > 1);
     assert_eq!(filter(&snapshotting, "cf").unwrap(), expected);
-    assert!(
-        queue
-            .iter()
-            .all(|delta| matches!(delta.request, BaseOperation::CfAdd(_)))
-    );
 
-    // Counts alone take no record and no revision, and create no key.
-    let before = (queue.len(), revision);
+    // Counts keep the stored data unchanged.
+    let before = run_snapshot.state();
     let counts = exec(&[&["CF.COUNT", "cf", "item:1"], &["CF.COUNT", "none", "a"]]);
-    let reply = apply(
-        &snapshotting,
-        counts,
-        clock + 1,
-        Some((&mut queue, &mut revision)),
-    );
+    let reply = apply(&snapshotting, counts, clock + 1, Some(&mut run_snapshot));
     assert_eq!(reply.encode_proto(2), b"*2\r\n:2\r\n:0\r\n");
-    assert_eq!((queue.len(), revision), before);
+    assert_eq!(run_snapshot.state(), before);
     assert_eq!(filter(&snapshotting, "none"), None);
 
-    // The snapshot taken before these writes plus the records gives the live
-    // filter, so replay does not need the counts.
-    let restored = restore(&full, &queue, clock).await;
+    // Replay the original Raft requests after loading the initial filter.
+    let restored = run_snapshot.recover_at(0).await;
     assert_eq!(filter(&restored, "cf").unwrap(), expected);
 }
 
@@ -1255,12 +1176,11 @@ fn cf_count_never_observes_a_write_in_progress() {
                 });
             }
 
-            // The second half runs in the snapshot `Start` phase, where a write
-            // changes a copy and then publishes it.
-            let mut queue = Vec::new();
-            let mut revision = 0;
+            // Start a snapshot halfway through the writes.
+            let mut run_snapshot = None;
             for (step, operation) in operations.into_iter().enumerate() {
-                let snapshot = (step >= 2000).then_some((&mut queue, &mut revision));
+                let snapshot = (step >= 2000)
+                    .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
                 let reply = apply(&cache, operation, clock + step as u64, snapshot);
                 assert_eq!(text(reply), ":1\r\n", "{step}");
             }
@@ -1557,8 +1477,7 @@ fn cf_reserve_runs_inside_exec_and_lua() {
 
 #[test]
 fn cf_reserve_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica applies the log normally; the other is in the snapshot
-    // `Start` phase, where a write is recorded only if it changed something.
+    // One replica captures a snapshot during these writes.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
 
@@ -1603,8 +1522,7 @@ fn cf_reserve_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
         ),
     ]);
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected) in operations {
         clock += 1;
@@ -1612,25 +1530,18 @@ fn cf_reserve_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
-        // A refused reservation leaves no record and takes no revision.
+
         let refused = reply.starts_with('-');
-        assert_eq!((queue.len(), revision) == before, refused, "{reply}");
+        assert_eq!(run_snapshot.state() == before, refused, "{reply}");
     }
-    // Each reservation is recorded as itself: the three sent directly and the
-    // one the script made on its first run.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::CfReserve(_)))
-        .count();
-    assert_eq!(recorded, 4);
 
     // The same items go into both replicas after the reservations.
     for item in 0..600 {
@@ -1643,7 +1554,7 @@ fn cf_reserve_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
                 &snapshotting,
                 command(&args),
                 clock,
-                Some((&mut queue, &mut revision)),
+                Some(&mut run_snapshot),
             ));
             assert_eq!(reply, expected, "{args:?}");
         }
@@ -1657,7 +1568,7 @@ fn cf_reserve_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
 }
 
 #[tokio::test]
-async fn cf_reserve_snapshot_cas_replays_every_scan_cut() {
+async fn cf_reserve_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -1712,28 +1623,18 @@ async fn cf_reserve_snapshot_cas_replays_every_scan_cut() {
         (command(&["CF.ADD", "old", "last"]), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
     // `brief` has expired by now; reserving it again is a creation.
     while tick() < 400 {}
     let reserve = command(&["CF.RESERVE", "brief", "8", "BUCKETSIZE", "1"]);
-    let reply = apply(&cache, reserve, tick(), Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, reserve, tick(), Some(&mut run_snapshot));
     assert_eq!(text(reply), "+OK\r\n");
-    cuts.push(dump(&cache).await);
-
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::CfReserve(_)))
-        .count();
-    assert_eq!(recorded, 6);
 
     let keys = ["old", "gone", "brief", "fresh", "batch", "once", "absent"];
     let expected = keys.map(|key| filter(&cache, key));
@@ -1747,8 +1648,8 @@ async fn cf_reserve_snapshot_cas_replays_every_scan_cut() {
         Some((None, built((16, 2, 20, 4), &["e", "f"])))
     );
     assert_eq!(expected[6], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| filter(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -1987,7 +1888,7 @@ fn cf_info_inside_exec_and_lua_sees_the_writes_before_it() {
 }
 
 #[tokio::test]
-async fn cf_info_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
+async fn cf_info_in_the_log_agrees_on_replicas_without_changing_data() {
     // Stores an item only while the filter is smaller than a limit, so the
     // size CF.INFO reports decides which commands write. A size taken from
     // allocated capacity would differ between the two replicas below.
@@ -1996,18 +1897,15 @@ async fn cf_info_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
                              redis.call('CF.ADD', KEYS[1], ARGV[1]) \
                            end \
                            return {info[2], info[6], info[8]}";
-    // One replica applies the log normally and grows the filter in place; the
-    // other is in the snapshot `Start` phase and publishes a copy per write.
+    // Both replicas grow the filter while one captures a snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
-    let full = dump(&snapshotting).await;
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 1;
     let reserve = || command(&["CF.RESERVE", "cf", "8", "EXPANSION", "2"]);
     assert_eq!(text(apply(&plain, reserve(), clock, None)), "+OK\r\n");
-    let snapshot = Some((&mut queue, &mut revision));
+    let snapshot = Some(&mut run_snapshot);
     assert_eq!(
         text(apply(&snapshotting, reserve(), clock, snapshot)),
         "+OK\r\n"
@@ -2019,13 +1917,11 @@ async fn cf_info_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
         clock += 1;
         let script = || eval(BOUNDED, &["cf"], &[&item, "1000"]);
         let expected = text(apply(&plain, script(), clock, None));
-        let recorded = queue.len();
-        let snapshot = Some((&mut queue, &mut revision));
+        let recorded = run_snapshot.state();
+        let snapshot = Some(&mut run_snapshot);
         let reply = text(apply(&snapshotting, script(), clock, snapshot));
         assert_eq!(reply, expected, "{item}");
-        // The info is not recorded; the CF.ADD it allowed is.
-        written += queue.len() - recorded;
-        assert!(queue.len() - recorded <= 1, "{item}");
+        written += usize::from(run_snapshot.state() != recorded);
     }
     // The seventh sub-filter took the size past the limit, and nothing was
     // stored after that.
@@ -2037,30 +1933,22 @@ async fn cf_info_in_the_log_agrees_on_replicas_and_leaves_no_snapshot_record() {
         info(read_request_info(&plain, "cf")),
         [40 + 16 * 7 + 8 * 127, 4, 7, written as u64, 0, 2, 2, 20]
     );
-    assert_eq!(queue.len(), written + 1);
-    assert!(matches!(queue[0].request, BaseOperation::CfReserve(_)));
-    assert!(
-        queue[1..]
-            .iter()
-            .all(|delta| matches!(delta.request, BaseOperation::CfAdd(_)))
-    );
 
-    // Infos alone take no record and no revision, and create no key.
-    let before = (queue.len(), revision);
+    // Infos keep the stored data unchanged.
+    let before = run_snapshot.state();
     let infos = exec(&[&["CF.INFO", "cf"], &["CF.INFO", "none"]]);
-    let snapshot = Some((&mut queue, &mut revision));
+    let snapshot = Some(&mut run_snapshot);
     let reply = text(apply(&snapshotting, infos, clock + 1, snapshot));
     assert!(
         reply.starts_with("*2\r\n*16\r\n+Size\r\n:1168\r\n"),
         "{reply}"
     );
     assert!(reply.ends_with(KEY_NOT_FOUND), "{reply}");
-    assert_eq!((queue.len(), revision), before);
+    assert_eq!(run_snapshot.state(), before);
     assert_eq!(filter(&snapshotting, "none"), None);
 
-    // The snapshot taken before these writes plus the records gives the live
-    // filter, so replay does not need the infos.
-    let restored = restore(&full, &queue, clock).await;
+    // Replay the original Raft requests after loading the initial filter.
+    let restored = run_snapshot.recover_at(0).await;
     assert_eq!(filter(&restored, "cf").unwrap(), expected);
     assert_eq!(
         info(read_request_info(&restored, "cf")),
@@ -2123,16 +2011,15 @@ fn cf_info_never_observes_a_write_in_progress() {
                 });
             }
 
-            // The second half of the keys is written in the snapshot `Start`
-            // phase, where a write changes a copy and then publishes it.
-            let mut queue = Vec::new();
-            let mut revision = 0;
+            // Take a snapshot halfway through the keys.
+            let mut run_snapshot = None;
             let name = if adding { "CF.ADD" } else { "CF.DEL" };
             let mut clock = clock;
             for (index, key) in keys.iter().enumerate() {
                 for _ in 0..COPIES {
                     clock += 1;
-                    let snapshot = (index >= keys.len() / 2).then_some((&mut queue, &mut revision));
+                    let snapshot = (index >= keys.len() / 2)
+                        .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
                     let reply = apply(&cache, command(&[name, key, "dup"]), clock, snapshot);
                     assert_eq!(text(reply), ":1\r\n", "{key}");
                 }

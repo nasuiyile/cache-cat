@@ -6,7 +6,6 @@ use crate::protocol::raft_command::ReadRaftCommand;
 use crate::raft::store::snapshot::snapshot_handler::{
     dump_cache_to_path, get_snapshot_file_name, load_cache_from_path,
 };
-use crate::raft::store::statemachine::{RaftMetaData, SnapshotState};
 use crate::raft::types::core::mocha::core::{MyCache, Update, UpdateType};
 use crate::raft::types::core::mocha::request_handler::{base_request, read_request};
 use crate::raft::types::core::response_value::Value;
@@ -14,7 +13,6 @@ use crate::raft::types::entry::base_operation::BaseOperation;
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 fn apply(cache: &MyCache, operation: BaseOperation) {
     let mut update_type = UpdateType::None;
@@ -106,23 +104,11 @@ async fn hscan_hash_survives_disk_snapshot_after_growth_and_deletion() {
     assert_eq!(scan_all(&source), expected);
 
     let directory = tempfile::tempdir().unwrap();
-    let metadata = Arc::new(Mutex::new(RaftMetaData {
-        snapshot_state: SnapshotState::Start,
-        snapshot_revision: 0,
-        last_applied_log_id: None,
-        last_membership: Default::default(),
-    }));
-    dump_cache_to_path(
-        source.clone(),
-        directory.path(),
-        metadata,
-        Arc::new(Mutex::new(Vec::new())),
-    )
-    .await
-    .unwrap();
+    dump_cache_to_path(source.clone(), directory.path(), Default::default())
+        .await
+        .unwrap();
     let restored = Arc::new(MyCache::new(1).unwrap());
-    restored.pause_expire_workers();
-    let (_, queue, clock, _) = load_cache_from_path(
+    let (_, clock) = load_cache_from_path(
         restored.clone(),
         directory
             .path()
@@ -132,8 +118,7 @@ async fn hscan_hash_survives_disk_snapshot_after_growth_and_deletion() {
     .await
     .unwrap()
     .unwrap();
-    assert!(queue.is_empty());
-    restored.set_write_clock(clock);
+    assert_eq!(restored.get_write_clock(), clock);
     assert_eq!(scan_all(&restored), expected);
     for (field, value) in &expected {
         let reply = restored.execute_read(

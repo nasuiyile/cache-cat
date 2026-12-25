@@ -1370,7 +1370,7 @@ mod tests {
             .raft_meta_data
             .lock()
             .await
-            .snapshot_state = SnapshotState::Start;
+            .snapshot_state = SnapshotState::Tail;
         for parts in [vec!["BGSAVE"], vec!["BGSAVE", "SCHEDULE"]] {
             let args = parts
                 .into_iter()

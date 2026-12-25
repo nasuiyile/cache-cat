@@ -227,7 +227,7 @@ impl ComputeCommand for SPopReq {
                 let mut rng = DeterministicRng::for_key(&self.key, write_clock);
 
                 // ScanSet preserves dense member order across replicated writes,
-                // snapshot clones and restoration. Hash buckets may differ by
+                // snapshot serialization and restoration. Hash buckets may differ by
                 // node, but the same clock selects the same dense index. Sampling
                 // and swap-removing in place takes expected O(pop_count), without
                 // collecting or sorting the entire set, and never repeats a member.

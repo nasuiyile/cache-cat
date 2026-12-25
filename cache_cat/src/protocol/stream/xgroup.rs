@@ -265,7 +265,6 @@ impl ComputeCommand for XGroupReq {
         _clock: u64,
     ) -> (MochaOperation<MyValue>, Value) {
         let expire = entry.get_expire_policy();
-        let version = entry.value.version;
         let ValueObject::Stream(stream) = entry.value.data else {
             return (MochaOperation::Abort, ProtocolError::WrongType.into());
         };
@@ -305,10 +304,7 @@ impl ComputeCommand for XGroupReq {
         match out {
             Ok(v) => (
                 MochaOperation::Insert {
-                    value: MyValue {
-                        version,
-                        data: ValueObject::Stream(stream),
-                    },
+                    value: MyValue::new(ValueObject::Stream(stream)),
                     expire,
                 },
                 v,

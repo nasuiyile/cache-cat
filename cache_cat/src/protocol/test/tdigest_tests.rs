@@ -2,21 +2,20 @@
 //! compare digests between replicas and across snapshot replay, not just
 //! replies.
 
+use super::snapshot_support::SnapshotRun;
 use crate::error::ProtocolError;
 use crate::protocol::lua::eval::EvalParams;
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::protocol::transaction::{QueuedOperation, exec::ExecParams};
-use crate::raft::types::core::mocha::core::{MyCache, MyValue, Update, UpdateType};
-use crate::raft::types::core::mocha::request_handler::{base_request, do_request, read_request};
+use crate::raft::types::core::mocha::core::{MyCache, MyValue};
+use crate::raft::types::core::mocha::request_handler::read_request;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::structure::tdigest::TDigest;
 use crate::raft::types::core::value_object::ValueObject;
-use crate::raft::types::entry::base_operation::BaseOperation;
-use crate::raft::types::entry::request::{AtomicRequest, Operation, RedisOperation, Request};
+use crate::raft::types::entry::request::{Operation, RedisOperation};
 use bytes::Bytes;
 use parking_lot::RwLock;
 use serde::Serialize;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -63,24 +62,9 @@ fn apply(
     cache: &MyCache,
     operation: Operation,
     clock: u64,
-    snapshot: Option<(&mut Vec<AtomicRequest>, &mut u64)>,
+    run: Option<&mut SnapshotRun<'_>>,
 ) -> Value {
-    // The request must survive the encoding the Raft log uses.
-    let request = Request::new(clock, 0, operation);
-    let request: Request = bincode2::deserialize(&bincode2::serialize(&request).unwrap()).unwrap();
-    let (clock, db_number) = request.split_u64();
-    let mut update_type = match snapshot {
-        Some((queue, revision)) => UpdateType::Snapshot { queue, revision },
-        None => UpdateType::None,
-    };
-    let mut update = Update {
-        effects: None,
-        waiters: None,
-        db_number,
-        write_clock: cache.set_write_clock(clock),
-        update_type: &mut update_type,
-    };
-    do_request(cache, request.operation, &mut update, true)
+    super::snapshot_support::apply(cache, operation, 0, clock, run)
 }
 
 /// Run one client command: reads take the lease-read path, writes the log.
@@ -350,40 +334,6 @@ fn store(cache: &MyCache, key: &str, raw: &RawDigest) {
         .insert_persistent(Bytes::copy_from_slice(key.as_bytes()), MyValue::new(value));
 }
 
-async fn dump(cache: &MyCache) -> Vec<u8> {
-    let mut bytes = Cursor::new(Vec::new());
-    cache.dump_cache_to_writer(&mut bytes).await.unwrap();
-    bytes.into_inner()
-}
-
-async fn restore(full: &[u8], queue: &[AtomicRequest], clock: u64) -> MyCache {
-    let cache = MyCache::new(2).unwrap();
-    cache.pause_expire_workers();
-    cache
-        .load_cache_from_reader(&mut Cursor::new(full))
-        .await
-        .unwrap();
-    let queue: Vec<AtomicRequest> =
-        bincode2::deserialize(&bincode2::serialize(queue).unwrap()).unwrap();
-    for delta in queue {
-        let mut update_type = UpdateType::CAS {
-            expected_revision: delta.expected_revision,
-            revision: delta.version,
-        };
-        let mut update = Update {
-            effects: None,
-            waiters: None,
-            db_number: delta.db_number,
-            write_clock: cache.set_write_clock(delta.write_clock),
-            update_type: &mut update_type,
-        };
-        base_request(&cache, delta.request, &mut update);
-    }
-    cache.set_write_clock(clock);
-    cache.resume_expire_workers();
-    cache
-}
-
 #[test]
 fn tdigest_create_creates_an_empty_digest_with_the_requested_compression() {
     let cache = MyCache::new(2).unwrap();
@@ -562,8 +512,7 @@ fn tdigest_create_runs_inside_exec_and_lua() {
 
 #[test]
 fn tdigest_create_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica applies the log normally; the other is in the snapshot
-    // `Start` phase, where a write is recorded only if it changed something.
+    // One replica captures a snapshot during these writes.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
 
@@ -616,8 +565,7 @@ fn tdigest_create_keeps_replicas_identical_whether_or_not_they_are_snapshotting(
         ),
     ];
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected, changes) in operations {
         clock += 1;
@@ -625,28 +573,21 @@ fn tdigest_create_keeps_replicas_identical_whether_or_not_they_are_snapshotting(
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
-        // A refused creation leaves no record and takes no revision.
+
         assert_eq!(
-            (queue.len(), revision) != before,
+            run_snapshot.state() != before,
             changes,
             "operation {clock}: {reply}"
         );
     }
-    // Each creation is recorded as itself: the three sent directly and the
-    // one the script made on its first run.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::TDigestCreate(_)))
-        .count();
-    assert_eq!(recorded, 4);
 
     let keys = ["default", "fine", "once", "bad", "text"];
     for key in keys {
@@ -666,7 +607,7 @@ fn tdigest_create_keeps_replicas_identical_whether_or_not_they_are_snapshotting(
 }
 
 #[tokio::test]
-async fn tdigest_create_snapshot_cas_replays_every_scan_cut() {
+async fn tdigest_create_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -715,28 +656,18 @@ async fn tdigest_create_snapshot_cas_replays_every_scan_cut() {
         (script("15"), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
     // `brief` has expired by now; creating it again is a creation.
     while tick() < 400 {}
     let create = command(&["TDIGEST.CREATE", "brief", "COMPRESSION", "5"]);
-    let reply = apply(&cache, create, tick(), Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, create, tick(), Some(&mut run_snapshot));
     assert_eq!(text(reply), "+OK\r\n");
-    cuts.push(dump(&cache).await);
-
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::TDigestCreate(_)))
-        .count();
-    assert_eq!(recorded, 6);
 
     let keys = ["old", "gone", "brief", "fresh", "batch", "once", "absent"];
     let expected = keys.map(|key| digest(&cache, key));
@@ -747,8 +678,8 @@ async fn tdigest_create_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(expected[4], Some((None, empty(20))));
     assert_eq!(expected[5], Some((None, empty(15))));
     assert_eq!(expected[6], None);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         let actual = keys.map(|key| digest(&restored, key));
         assert_eq!(actual, expected, "scan after operation {cut}");
     }
@@ -982,9 +913,7 @@ fn tdigest_add_runs_inside_exec_and_lua() {
 #[test]
 fn tdigest_add_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
     // One replica applies the log normally and changes its digests in place.
-    // The other is in the snapshot `Start` phase: every write works on a copy
-    // of the digest, which has no spare room, and is recorded only if it
-    // changed something.
+    // The other does the same while taking a snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
 
@@ -1032,8 +961,7 @@ fn tdigest_add_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
         }
     }
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected, changes) in operations {
         clock += 1;
@@ -1041,28 +969,21 @@ fn tdigest_add_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
-        // A refused command leaves no record and takes no revision.
+
         assert_eq!(
-            (queue.len(), revision) != before,
+            run_snapshot.state() != before,
             changes,
             "operation {clock}: {reply}"
         );
     }
-    // Every command that added samples is recorded as itself, those the
-    // script sent included.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::TDigestAdd(_)))
-        .count();
-    assert_eq!(recorded, 3 * 400);
 
     for key in ["small", "default", "once"] {
         let (ttl, expected) = digest(&plain, key).unwrap();
@@ -1078,7 +999,7 @@ fn tdigest_add_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
 }
 
 #[tokio::test]
-async fn tdigest_add_snapshot_cas_replays_every_scan_cut() {
+async fn tdigest_add_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -1136,39 +1057,28 @@ async fn tdigest_add_snapshot_cas_replays_every_scan_cut() {
         (add("old", &[1e6]), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
     // `brief` has expired by now: there is no digest to add to until it is
     // created again.
     while tick() < 400 {}
-    let before = (queue.len(), revision);
     let reply = apply(
         &cache,
         add("brief", &[1.0]),
         tick(),
-        Some((&mut queue, &mut revision)),
+        Some(&mut run_snapshot),
     );
     assert_eq!(text(reply), KEY_NOT_FOUND);
-    assert_eq!((queue.len(), revision), before);
+    assert_eq!(digest(&cache, "brief"), None);
     for operation in [command(&["TDIGEST.CREATE", "brief"]), add("brief", &[8.0])] {
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert_eq!(text(reply), "+OK\r\n");
-        cuts.push(dump(&cache).await);
     }
-
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::TDigestAdd(_)))
-        .count();
-    assert_eq!(recorded, 12);
 
     let keys = ["old", "gone", "brief", "fresh", "batch", "once", "absent"];
     let expected = keys.map(|key| digest(&cache, key));
@@ -1184,8 +1094,8 @@ async fn tdigest_add_snapshot_cas_replays_every_scan_cut() {
     );
     assert_eq!(expected[6], None);
     assert!(expected[0].as_ref().unwrap().1.total_compressions() > 3);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         for (key, expected) in keys.iter().zip(&expected) {
             let actual = digest(&restored, key);
             assert_eq!(
@@ -1232,7 +1142,6 @@ async fn tdigest_add_records_a_refused_sample_that_still_changed_the_digest() {
         };
         store(cache, "full", &full);
     }
-    let scan = dump(&snapshotting).await;
     let untouched = ["nearly", "full"].map(|key| digest(&plain, key).unwrap().1);
 
     // Each operation with whether it changes anything. All but the first are
@@ -1247,8 +1156,7 @@ async fn tdigest_add_records_a_refused_sample_that_still_changed_the_digest() {
         // Now there is nothing left to compress either.
         (add("full", &[16.0]), OVERFLOW, false),
     ];
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected, changes) in operations {
         clock += 1;
@@ -1256,21 +1164,20 @@ async fn tdigest_add_records_a_refused_sample_that_still_changed_the_digest() {
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
         assert_eq!(
-            (queue.len(), revision) != before,
+            run_snapshot.state() != before,
             changes,
             "operation {clock}: {reply}"
         );
     }
-    assert_eq!(queue.len(), 2);
 
     let (_, nearly) = digest(&plain, "nearly").unwrap();
     assert_eq!((nearly.node_count(), nearly.observations()), (3, i64::MAX));
@@ -1283,7 +1190,7 @@ async fn tdigest_add_records_a_refused_sample_that_still_changed_the_digest() {
 
     // The replica that was snapshotting and the one restored from its
     // snapshot hold what the plain replica holds.
-    let restored = restore(&scan, &queue, clock).await;
+    let restored = run_snapshot.recover_at(0).await;
     for key in ["nearly", "full"] {
         let expected = bytes(&digest(&plain, key).unwrap().1);
         for (replica, cache) in [("snapshotting", &snapshotting), ("restored", &restored)] {
@@ -1466,19 +1373,18 @@ fn tdigest_quantile_needs_a_digest_and_looks_at_the_key_before_the_fractions() {
 fn tdigest_quantile_leaves_replicas_identical_however_often_it_is_asked() {
     // Three replicas apply the same log. `quiet` serves no query. `busy` is
     // asked between all writes, as a leader is. `copying` is asked too and is
-    // in the snapshot `Start` phase, where every write works on a copy.
+    // capturing the state at the start of the log.
     let quiet = MyCache::new(2).unwrap();
     let busy = MyCache::new(2).unwrap();
     let copying = MyCache::new(2).unwrap();
     let asked = [0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0];
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&copying);
     let mut clock = 0;
     let mut apply_everywhere = |operation: Operation| {
         clock += 1;
         for (cache, snapshotting) in [(&quiet, false), (&busy, false), (&copying, true)] {
-            let snapshot = snapshotting.then_some((&mut queue, &mut revision));
+            let snapshot = snapshotting.then_some(&mut run_snapshot);
             let reply = apply(cache, operation.clone(), clock, snapshot);
             assert_eq!(text(reply), "+OK\r\n");
         }
@@ -1527,9 +1433,7 @@ fn tdigest_quantile_leaves_replicas_identical_however_often_it_is_asked() {
     );
     apply_everywhere(add("t", &[1.0]));
     assert_eq!(usage(&busy), usage(&quiet));
-    // Only the writes were recorded for the snapshot: the creation and every
-    // command that added samples.
-    assert_eq!(queue.len(), 902);
+    assert_eq!(run_snapshot.len(), 902);
 }
 
 /// Adds the median and the maximum of the digest to it and keeps both in a
@@ -1620,10 +1524,8 @@ async fn tdigest_quantile_answers_the_same_on_every_replica_when_a_script_writes
             "+OK\r\n"
         );
     }
-    let scan = dump(&snapshotting).await;
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 2;
     for round in 0..300_u32 {
         let operations = [
@@ -1638,17 +1540,12 @@ async fn tdigest_quantile_answers_the_same_on_every_replica_when_a_script_writes
             if round % 5 == 0 {
                 quantiles(&plain, "t", &[0.5]);
             }
-            let reply = apply(
-                &snapshotting,
-                operation,
-                clock,
-                Some((&mut queue, &mut revision)),
-            );
+            let reply = apply(&snapshotting, operation, clock, Some(&mut run_snapshot));
             assert_eq!(text(reply), expected, "round {round}");
         }
     }
 
-    let restored = restore(&scan, &queue, clock).await;
+    let restored = run_snapshot.recover_at(0).await;
     let (_, expected) = digest(&plain, "t").unwrap();
     assert_eq!(expected.observations(), 3 + 300 * 3);
     assert!(expected.total_compressions() > 20);
@@ -1697,12 +1594,11 @@ fn tdigest_quantile_never_observes_a_write_in_progress() {
             });
         }
 
-        // The second half runs in the snapshot `Start` phase, where a write
-        // changes a copy and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // Start a snapshot halfway through the writes.
+        let mut run_snapshot = None;
         for step in 1..=6_000_u32 {
-            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let snapshot = (step > 3_000)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let reply = apply(
                 &cache,
                 add("t", &[f64::from(step)]),
@@ -2225,9 +2121,7 @@ fn tdigest_merge_runs_inside_exec_and_lua() {
 
 #[test]
 fn tdigest_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
-    // One replica applies the log normally. The other is in the snapshot
-    // `Start` phase, where the merged digest is recorded as the value the
-    // destination gets, so that replaying the record needs no source.
+    // One of the replicas captures a snapshot during these merges.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
 
@@ -2283,8 +2177,7 @@ fn tdigest_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting()
         }
     }
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     for (operation, expected, changes) in operations {
         clock += 1;
@@ -2292,27 +2185,21 @@ fn tdigest_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting()
             text(apply(&plain, operation.clone(), clock, None)),
             expected
         );
-        let before = (queue.len(), revision);
+        let before = run_snapshot.state();
         let reply = text(apply(
             &snapshotting,
             operation,
             clock,
-            Some((&mut queue, &mut revision)),
+            Some(&mut run_snapshot),
         ));
         assert_eq!(reply, expected);
-        // A refused merge leaves no record and takes no revision.
+
         assert_eq!(
-            (queue.len(), revision) != before,
+            run_snapshot.state() != before,
             changes,
             "operation {clock}: {reply}"
         );
     }
-    // Every merge is recorded as the digest it stored, not as itself.
-    let recorded = queue
-        .iter()
-        .filter(|delta| matches!(delta.request, BaseOperation::Insert(_)))
-        .count();
-    assert_eq!(recorded, 150);
 
     for key in ["a", "b", "to"] {
         let expected = stored(&plain, key);
@@ -2326,7 +2213,7 @@ fn tdigest_merge_keeps_replicas_identical_whether_or_not_they_are_snapshotting()
 }
 
 #[tokio::test]
-async fn tdigest_merge_snapshot_cas_replays_every_scan_cut() {
+async fn tdigest_merge_recovers_from_every_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     let mut clock = 0;
     let mut tick = || {
@@ -2390,23 +2277,19 @@ async fn tdigest_merge_snapshot_cas_replays_every_scan_cut() {
         (command(&["TDIGEST.MERGE", "a", "1", "b"]), true),
     ];
 
-    let mut cuts = vec![dump(&cache).await];
-    let mut queue = Vec::new();
-    let mut revision = 7;
+    let mut run_snapshot = SnapshotRun::begin(&cache);
     for (operation, changes) in operations {
-        let before = (queue.len(), revision);
-        let reply = apply(&cache, operation, tick(), Some((&mut queue, &mut revision)));
+        let before = run_snapshot.state();
+        let reply = apply(&cache, operation, tick(), Some(&mut run_snapshot));
         assert_eq!(!matches!(reply, Value::Error(_)), changes, "{reply:?}");
-        assert_eq!((queue.len(), revision) != before, changes, "{reply:?}");
-        cuts.push(dump(&cache).await);
+        assert_eq!(run_snapshot.state() != before, changes, "{reply:?}");
     }
     // The merge into `brief` dropped its TTL, so it is still there long
     // after it would have expired, and can be merged into again.
     while tick() < 400 {}
     let merge = command(&["TDIGEST.MERGE", "brief", "1", "a"]);
-    let reply = apply(&cache, merge, tick(), Some((&mut queue, &mut revision)));
+    let reply = apply(&cache, merge, tick(), Some(&mut run_snapshot));
     assert_eq!(text(reply), "+OK\r\n");
-    cuts.push(dump(&cache).await);
 
     let keys = ["a", "b", "old", "gone", "brief", "fresh", "batch", "absent"];
     let expected = keys.map(|key| digest(&cache, key));
@@ -2421,8 +2304,8 @@ async fn tdigest_merge_snapshot_cas_replays_every_scan_cut() {
     assert_eq!(observations(4), 30 + 30 + 55 + 70);
     assert_eq!(expected[3].as_ref().unwrap().1.compression(), 4);
     assert_eq!(observations(3), 30 + 55);
-    for (cut, full) in cuts.iter().enumerate() {
-        let restored = restore(full, &queue, cache.get_write_clock()).await;
+    for cut in 0..=run_snapshot.len() {
+        let restored = run_snapshot.recover_at(cut).await;
         for (key, expected) in keys.iter().zip(&expected) {
             let actual = digest(&restored, key);
             assert_eq!(
@@ -2441,17 +2324,16 @@ fn tdigest_merge_is_refused_whole_when_the_samples_can_no_longer_be_counted() {
     // Every round multiplies the samples by six until `i64::MAX` is passed.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 0;
     let mut everywhere = |operation: Operation| -> (String, bool) {
         clock += 1;
         let expected = text(apply(&plain, operation.clone(), clock, None));
-        let before = (queue.len(), revision);
-        let snapshot = Some((&mut queue, &mut revision));
+        let before = run_snapshot.state();
+        let snapshot = Some(&mut run_snapshot);
         let reply = text(apply(&snapshotting, operation, clock, snapshot));
         assert_eq!(reply, expected);
-        (reply, (queue.len(), revision) != before)
+        (reply, run_snapshot.state() != before)
     };
     for (key, from) in [("x", 1), ("y", 101)] {
         let create = command(&["TDIGEST.CREATE", key, "COMPRESSION", "1000"]);
@@ -2468,7 +2350,7 @@ fn tdigest_merge_is_refused_whole_when_the_samples_can_no_longer_be_counted() {
         let sixfold = command(&["TDIGEST.MERGE", "z", "5", "z", "z", "z", "z", "z"]);
         match everywhere(sixfold) {
             (reply, true) if reply == "+OK\r\n" => rounds += 1,
-            // The merge that does not fit is refused and recorded nowhere.
+            // The refused merge leaves the digest unchanged.
             refused => {
                 assert_eq!(refused, (OVERFLOW.to_string(), false));
                 break before;
@@ -2554,8 +2436,7 @@ fn tdigest_merge_never_shows_a_destination_half_built() {
         }
 
         // The second half runs in the snapshot `Start` phase.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        let mut run_snapshot = None;
         let mut clock = 0;
         for step in 1..=1_500_u32 {
             let key = if step % 2 == 0 { "a" } else { "b" };
@@ -2576,7 +2457,8 @@ fn tdigest_merge_never_shows_a_destination_half_built() {
             };
             for operation in [add(key, &[f64::from(step)]), command(merge)] {
                 clock += 1;
-                let snapshot = (step > 750).then_some((&mut queue, &mut revision));
+                let snapshot = (step > 750)
+                    .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
                 assert_eq!(text(apply(&cache, operation, clock, snapshot)), "+OK\r\n");
             }
         }
@@ -2884,10 +2766,8 @@ async fn tdigest_min_and_max_answer_the_same_on_every_replica_when_a_script_writ
             "+OK\r\n"
         );
     }
-    let scan = dump(&snapshotting).await;
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 2;
     // The extremes after each round, and what the last script found.
     let (mut low, mut high) = (1.0_f64, 3.0_f64);
@@ -2906,12 +2786,7 @@ async fn tdigest_min_and_max_answer_the_same_on_every_replica_when_a_script_writ
             if round % 5 == 0 {
                 extremes(&plain, "t");
             }
-            let reply = apply(
-                &snapshotting,
-                operation,
-                clock,
-                Some((&mut queue, &mut revision)),
-            );
+            let reply = apply(&snapshotting, operation, clock, Some(&mut run_snapshot));
             assert_eq!(text(reply), expected, "round {round}");
         }
         low = low.min(samples[0]).min(samples[1]);
@@ -2920,7 +2795,7 @@ async fn tdigest_min_and_max_answer_the_same_on_every_replica_when_a_script_writ
         (low, high) = (low - 1.0, high + 1.0);
     }
 
-    let restored = restore(&scan, &queue, clock).await;
+    let restored = run_snapshot.recover_at(0).await;
     let (_, expected) = digest(&plain, "t").unwrap();
     assert_eq!(expected.observations(), 3 + 300 * 4);
     assert!(expected.total_compressions() > 20);
@@ -2982,12 +2857,11 @@ fn tdigest_min_and_max_never_observe_a_write_in_progress() {
             });
         }
 
-        // The second half runs in the snapshot `Start` phase, where a write
-        // changes a copy and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // Start a snapshot halfway through the writes.
+        let mut run_snapshot = None;
         for step in 1..=6_000_u32 {
-            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let snapshot = (step > 3_000)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let sample = f64::from(step);
             let reply = apply(
                 &cache,
@@ -3169,20 +3043,19 @@ fn tdigest_cdf_needs_a_digest_and_looks_at_the_key_before_the_values() {
 fn tdigest_cdf_leaves_replicas_identical_however_often_it_is_asked() {
     // Three replicas apply the same log. `quiet` serves no query. `busy` is
     // asked between all writes, as a leader is. `copying` is asked too and is
-    // in the snapshot `Start` phase, where every write works on a copy.
+    // capturing the state at the start of the log.
     let quiet = MyCache::new(2).unwrap();
     let busy = MyCache::new(2).unwrap();
     let copying = MyCache::new(2).unwrap();
     // The samples lie between 0 and 105.
     let asked = [-1.0, 0.0, 10.25, 52.5, 100.0, 105.0, 200.0];
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&copying);
     let mut clock = 0;
     let mut apply_everywhere = |operation: Operation| {
         clock += 1;
         for (cache, snapshotting) in [(&quiet, false), (&busy, false), (&copying, true)] {
-            let snapshot = snapshotting.then_some((&mut queue, &mut revision));
+            let snapshot = snapshotting.then_some(&mut run_snapshot);
             let reply = apply(cache, operation.clone(), clock, snapshot);
             assert_eq!(text(reply), "+OK\r\n");
         }
@@ -3232,9 +3105,7 @@ fn tdigest_cdf_leaves_replicas_identical_however_often_it_is_asked() {
     );
     apply_everywhere(add("t", &[1.0]));
     assert_eq!(memory_usage(&busy, "t"), memory_usage(&quiet, "t"));
-    // Only the writes were recorded for the snapshot: the creation and every
-    // command that added samples.
-    assert_eq!(queue.len(), 902);
+    assert_eq!(run_snapshot.len(), 902);
 }
 
 /// Adds a sample computed from two fractions the digest answered with and
@@ -3324,10 +3195,8 @@ async fn tdigest_cdf_answers_the_same_on_every_replica_when_a_script_writes_it_b
             "+OK\r\n"
         );
     }
-    let scan = dump(&snapshotting).await;
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 2;
     let mut answers = std::collections::HashSet::new();
     for round in 0..300_u32 {
@@ -3343,12 +3212,7 @@ async fn tdigest_cdf_answers_the_same_on_every_replica_when_a_script_writes_it_b
             if round % 5 == 0 {
                 cdf(&plain, "t", &[3.5, 26.0]);
             }
-            let reply = apply(
-                &snapshotting,
-                operation,
-                clock,
-                Some((&mut queue, &mut revision)),
-            );
+            let reply = apply(&snapshotting, operation, clock, Some(&mut run_snapshot));
             assert_eq!(text(reply), expected, "round {round}");
             answers.insert(expected);
         }
@@ -3356,7 +3220,7 @@ async fn tdigest_cdf_answers_the_same_on_every_replica_when_a_script_writes_it_b
     // The scripts read interpolated fractions that kept changing.
     assert!(answers.len() > 250, "{}", answers.len());
 
-    let restored = restore(&scan, &queue, clock).await;
+    let restored = run_snapshot.recover_at(0).await;
     let expected = stored(&plain, "t");
     assert_eq!(expected.observations(), 3 + 300 * 3);
     assert!(expected.total_compressions() > 20);
@@ -3417,12 +3281,11 @@ fn tdigest_cdf_never_observes_a_write_in_progress() {
             });
         }
 
-        // The second half runs in the snapshot `Start` phase, where a write
-        // changes a copy and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // Start a snapshot halfway through the writes.
+        let mut run_snapshot = None;
         for step in 1..=6_000_u32 {
-            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let snapshot = (step > 3_000)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let reply = apply(
                 &cache,
                 add("t", &[f64::from(step)]),
@@ -3698,9 +3561,8 @@ async fn tdigest_info_in_the_log_agrees_on_replicas_whatever_they_hold_beside_th
     // compressions and the memory it read, so a replica that reported any of
     // them differently would hold a different digest from then on. The
     // replicas differ in everything that is local: `plain` grows its arrays
-    // in place and has answered queries, `snapshotting` is in the snapshot
-    // `Start` phase and publishes an exact copy for every write, and a third
-    // is restored from that snapshot.
+    // in place and has answered queries. A second replica captures a
+    // snapshot, and a third is restored from that snapshot.
     let plain = MyCache::new(2).unwrap();
     let snapshotting = MyCache::new(2).unwrap();
     let create = command(&["TDIGEST.CREATE", "t", "COMPRESSION", "5"]);
@@ -3711,10 +3573,8 @@ async fn tdigest_info_in_the_log_agrees_on_replicas_whatever_they_hold_beside_th
             "+OK\r\n"
         );
     }
-    let scan = dump(&snapshotting).await;
 
-    let mut queue = Vec::new();
-    let mut revision = 0;
+    let mut run_snapshot = SnapshotRun::begin(&snapshotting);
     let mut clock = 2;
     let mut answers = std::collections::HashSet::new();
     let mut local_memory_differed = false;
@@ -3732,27 +3592,22 @@ async fn tdigest_info_in_the_log_agrees_on_replicas_whatever_they_hold_beside_th
                 quantiles(&plain, "t", &[0.5]);
                 cdf(&plain, "t", &[10.0]);
             }
-            let reply = apply(
-                &snapshotting,
-                operation,
-                clock,
-                Some((&mut queue, &mut revision)),
-            );
+            let reply = apply(&snapshotting, operation, clock, Some(&mut run_snapshot));
             assert_eq!(text(reply), expected, "round {round}");
             answers.insert(expected);
         }
         assert_eq!(info(&plain, "t"), info(&snapshotting, "t"), "round {round}");
+        // The first replica alone retains a local cache of query centroids.
+        quantiles(&plain, "t", &[0.5]);
         local_memory_differed |= memory_usage(&plain, "t") != memory_usage(&snapshotting, "t");
     }
     // The numbers kept changing, and what the two replicas had allocated was
     // not the same on the way.
     assert!(answers.len() > 250, "{}", answers.len());
     assert!(local_memory_differed);
-    // The info itself is not recorded for the snapshot. The writes are: the
-    // samples of each round, and the samples and the string of each script.
-    assert_eq!(queue.len(), 900);
+    assert_eq!(run_snapshot.len(), 600);
 
-    let restored = restore(&scan, &queue, clock).await;
+    let restored = run_snapshot.recover_at(0).await;
     let expected = stored(&plain, "t");
     assert_eq!(expected.observations(), 3 + 300 * 5);
     assert!(expected.total_compressions() > 20);
@@ -3804,12 +3659,11 @@ fn tdigest_info_never_observes_a_write_in_progress() {
             });
         }
 
-        // The second half runs in the snapshot `Start` phase, where a write
-        // changes a copy and then publishes it.
-        let mut queue = Vec::new();
-        let mut revision = 0;
+        // Start a snapshot halfway through the writes.
+        let mut run_snapshot = None;
         for step in 1..=6_000_u32 {
-            let snapshot = (step > 3_000).then_some((&mut queue, &mut revision));
+            let snapshot = (step > 3_000)
+                .then(|| run_snapshot.get_or_insert_with(|| SnapshotRun::begin(&cache)));
             let batch: Vec<f64> = (0..1 + step % 3).map(|at| f64::from(step + at)).collect();
             let reply = apply(&cache, add("t", &batch), u64::from(step), snapshot);
             assert_eq!(text(reply), "+OK\r\n", "{step}");

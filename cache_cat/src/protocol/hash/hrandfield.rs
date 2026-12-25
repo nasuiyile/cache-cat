@@ -369,7 +369,6 @@ mod tests {
         assert_eq!(encoded_hash(&right), before);
         assert_eq!(encoded_hash(&restored), before);
         assert_eq!(left.expire_at, Some(100_000));
-        assert_eq!(left.value.version, 0);
     }
 
     #[test]

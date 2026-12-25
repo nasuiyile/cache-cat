@@ -6,12 +6,12 @@ use crate::raft::types::core::size_estimate::{
 };
 use crate::raft::types::core::structure::count_min_sketch::CountMinSketch;
 use crate::raft::types::core::structure::cuckoo_filter::CuckooFilter;
-use crate::raft::types::core::structure::scan_set::ScanSet;
 use crate::raft::types::core::structure::json::JsonDocument;
+use crate::raft::types::core::structure::scan_map::ScanMap as HashMap;
+use crate::raft::types::core::structure::scan_set::ScanSet;
 use crate::raft::types::core::structure::sorted_set::SortedSet;
 use crate::raft::types::core::structure::stream::RedisStream;
 use crate::raft::types::core::structure::tdigest::TDigest;
-use crate::raft::types::core::structure::scan_map::ScanMap as HashMap;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -60,8 +60,8 @@ pub enum ValueObject {
 }
 
 impl ValueObject {
-    /// Copy mutable containers so a queued INSERT retains its computed value
-    /// when later commands mutate the live cache. Immutable bytes can be shared.
+    /// Independent copy for tests comparing replicated container layouts.
+    #[cfg(test)]
     pub(crate) fn snapshot_clone(&self) -> Self {
         match self {
             Self::Int(value) => Self::Int(*value),
@@ -96,8 +96,10 @@ impl ValueObject {
                 value.write().memory_usage_with_samples(samples).total_bytes
             }
             ValueObject::Json(value) => {
-                crate::raft::types::core::size_estimate::estimate_arc_allocation::<Mutex<JsonDocument>>()
-                    .saturating_add(value.lock().estimated_heap_usage())
+                crate::raft::types::core::size_estimate::estimate_arc_allocation::<
+                    Mutex<JsonDocument>,
+                >()
+                .saturating_add(value.lock().estimated_heap_usage())
             }
             ValueObject::Cuckoo(value) => estimate_cuckoo_usage(value),
             ValueObject::TDigest(value) => estimate_tdigest_usage(value),
