@@ -108,6 +108,82 @@ async fn initialize_single_node(node: &RaftNode) {
 }
 
 #[tokio::test]
+async fn getdel_dispatches_through_raft_exec_and_lua() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    initialize_single_node(&node).await;
+    for (args, expected) in [
+        (&["SET", "k", "01"][..], b"+OK\r\n".as_slice()),
+        (&["gEtDeL", "k"], b"$2\r\n01\r\n"),
+        (&["GET", "k"], b"$-1\r\n"),
+        (&["GETDEL", "k"], b"$-1\r\n"),
+    ] {
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, args)
+                .await
+                .encode(),
+            expected,
+            "{args:?}"
+        );
+    }
+
+    queue_transaction(
+        &server,
+        &mut client,
+        &mut replies,
+        &[
+            &["SET", "k", "-42"],
+            &["GETDEL", "k"],
+            &["GETDEL", "k"],
+            &["HSET", "h", "field", "value"],
+            &["GETDEL", "h"],
+            &["HGET", "h", "field"],
+            &["SET", "k", "next"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["EXEC"])
+            .await
+            .encode(),
+        b"*7\r\n+OK\r\n$3\r\n-42\r\n$-1\r\n:1\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n$5\r\nvalue\r\n+OK\r\n"
+    );
+    let script = "return {redis.call('GETDEL', KEYS[1]), redis.call('GET', KEYS[1])}";
+    assert_eq!(
+        round_trip(
+            &server,
+            &mut client,
+            &mut replies,
+            &["EVAL", script, "1", "k"]
+        )
+        .await
+        .encode(),
+        b"*2\r\n$4\r\nnext\r\n$-1\r\n"
+    );
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn getdel_wrong_arity_aborts_exec_before_raft() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    for malformed in [&["GETDEL"][..], &["GETDEL", "k", "extra"]] {
+        queue_transaction(&server, &mut client, &mut replies, &[&["SET", "k", "v"]]).await;
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, malformed)
+                .await
+                .encode(),
+            b"-ERR wrong number of arguments for 'getdel' command\r\n"
+        );
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, &["EXEC"])
+                .await
+                .encode(),
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        );
+    }
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn getrange_dispatches_through_raft_reads_exec_and_lua() {
     let (_dir, node, server, mut client, mut replies) = test_connection().await;
     initialize_single_node(&node).await;

@@ -161,6 +161,7 @@ fn base_request_inner(
             Value::ok()
         }
         BaseOperation::Set(param) => my_cache.set(param, update),
+        BaseOperation::GetDel(param) => my_cache.execute_compute(param, update),
         BaseOperation::JsonSet(param) => my_cache.execute_compute(param, update),
         BaseOperation::JsonNumIncrBy(param) => my_cache.execute_compute(param, update),
         BaseOperation::JsonStrAppend(param) => my_cache.execute_compute(param, update),

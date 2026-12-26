@@ -46,6 +46,7 @@ use crate::protocol::string::append::AppendReq;
 use crate::protocol::string::decr::DecrReq;
 use crate::protocol::string::decrby::DecrByReq;
 use crate::protocol::string::fadd::PfAddReq;
+use crate::protocol::string::getdel::GetDelReq;
 use crate::protocol::string::incr::IncrReq;
 use crate::protocol::string::incrby::IncrByReq;
 use crate::protocol::string::incrbyfloat::IncrByFloatReq;
@@ -139,6 +140,8 @@ pub enum BaseOperation {
     CmsInitByDim(CmsInitByDimReq),
     CmsInitByProb(CmsInitByProbReq),
     CmsIncrBy(CmsIncrByReq),
+    // string
+    GetDel(GetDelReq),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

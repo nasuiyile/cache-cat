@@ -192,6 +192,7 @@ impl fmt::Display for Request {
             Operation::Base(op) => match op {
                 BaseOperation::Empty => write!(f, "None"),
                 BaseOperation::Set(req) => write!(f, "Set: {}", req),
+                BaseOperation::GetDel(req) => write!(f, "GetDel: {}", req),
                 BaseOperation::JsonSet(req) => write!(f, "JsonSet: {}", req),
                 BaseOperation::JsonNumIncrBy(req) => write!(f, "JsonNumIncrBy: {}", req),
                 BaseOperation::JsonStrAppend(req) => write!(f, "JsonStrAppend: {}", req),

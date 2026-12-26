@@ -85,6 +85,67 @@ async fn assert_all_scan_cuts(
 }
 
 #[tokio::test]
+async fn getdel_uses_the_replicated_clock_and_preserves_the_snapshot_cut() {
+    let cache = MyCache::new(2).unwrap();
+    apply(&cache, command(&["SET", "k", "other-db"]), 0, 10, None);
+    for args in [
+        &["SET", "k", "old", "PX", "100"][..],
+        &["SET", "expires", "value", "PX", "100"],
+        &["HSET", "hash", "f", "v"],
+        &["PEXPIRE", "hash", "500"],
+    ] {
+        apply(&cache, command(args), 1, 10, None);
+    }
+    let hash = entry(&cache, 1, "hash");
+    assert_eq!(hash.as_ref().unwrap().0, Some(510));
+    let mut run = SnapshotRun::begin(&cache);
+    let reply = apply(&cache, command(&["GETDEL", "k"]), 1, 109, Some(&mut run));
+    for proto in [2, 3] {
+        assert_eq!(reply.encode_proto(proto), b"$3\r\nold\r\n");
+    }
+    assert_eq!(entry(&cache, 1, "k"), None);
+    assert_eq!(
+        apply(&cache, command(&["GETDEL", "hash"]), 1, 109, Some(&mut run)).encode(),
+        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+    );
+    assert_eq!(entry(&cache, 1, "hash"), hash);
+
+    // Reuse the key before its old deadline. The new value must outlive it.
+    let set = command(&["SET", "k", "new", "NX"]);
+    assert_eq!(
+        apply(&cache, set, 1, 109, Some(&mut run)).encode(),
+        b"+OK\r\n"
+    );
+    let expired = command(&["GETDEL", "expires"]);
+    let reply = apply(&cache, expired, 1, 110, Some(&mut run));
+    assert_eq!(reply.encode_proto(2), b"$-1\r\n");
+    assert_eq!(reply.encode_proto(3), b"_\r\n");
+
+    let start = run.restore_start().await;
+    assert_eq!(
+        entry(&start, 1, "k"),
+        Some((Some(110), LogicalValue::String("old".into())))
+    );
+    assert_eq!(
+        entry(&start, 1, "expires"),
+        Some((Some(110), LogicalValue::String("value".into())))
+    );
+    for cut in 0..=run.len() {
+        let restored = run.recover_at(cut).await;
+        assert_eq!(
+            entry(&restored, 0, "k"),
+            Some((None, LogicalValue::String("other-db".into())))
+        );
+        assert_eq!(
+            entry(&restored, 1, "k"),
+            Some((None, LogicalValue::String("new".into())))
+        );
+        assert_eq!(entry(&restored, 1, "expires"), None);
+        assert_eq!(entry(&restored, 1, "hash"), hash);
+    }
+}
+
+#[tokio::test]
 async fn getrange_is_read_only_and_lua_replays_after_the_snapshot() {
     let cache = MyCache::new(2).unwrap();
     assert_eq!(

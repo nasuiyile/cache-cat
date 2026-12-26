@@ -40,6 +40,16 @@ impl GetParams {
     }
 }
 
+#[inline]
+pub(super) fn string_reply(data: ValueObject) -> Result<Value, ProtocolError> {
+    let bytes = match data {
+        ValueObject::String(bytes) => bytes,
+        ValueObject::Int(value) => value.to_string().into(),
+        _ => return Err(ProtocolError::WrongType),
+    };
+    Ok(Value::BulkString(Some(bytes)))
+}
+
 impl ReadCommand for GetParams {
     fn key(&self) -> &Bytes {
         &self.key
@@ -48,13 +58,7 @@ impl ReadCommand for GetParams {
     fn execute(&self, value: Option<EntrySnapshot<MyValue>>) -> Value {
         match value {
             None => Value::BulkString(None),
-            Some(v) => match v.value.data {
-                ValueObject::Int(int_value) => {
-                    Value::BulkString(Some(int_value.to_string().into()))
-                }
-                ValueObject::String(str_value) => Value::BulkString(Some(str_value)),
-                _ => ProtocolError::WrongType.into(),
-            },
+            Some(entry) => string_reply(entry.value.data).unwrap_or_else(Into::into),
         }
     }
 }

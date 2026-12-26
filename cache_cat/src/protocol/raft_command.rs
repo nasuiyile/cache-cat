@@ -99,6 +99,7 @@ use crate::protocol::string::decr::DecrCommand;
 use crate::protocol::string::decrby::DecrByCommand;
 use crate::protocol::string::fadd::PfAddCommand;
 use crate::protocol::string::get::GetCommand;
+use crate::protocol::string::getdel::GetDelCommand;
 use crate::protocol::string::getrange::GetRangeCommand;
 use crate::protocol::json::{
     arrappend::JsonArrAppendCommand, arrlen::JsonArrLenCommand, del::JsonDelCommand,
@@ -196,6 +197,7 @@ impl RaftCommandFactory {
         factory.register("PING", PingCommand);
         factory.register("ECHO", EchoCommand);
         factory.register("GET", GetCommand);
+        factory.register("GETDEL", GetDelCommand);
         factory.register("GETRANGE", GetRangeCommand);
         factory.register("JSON.GET", JsonGetCommand);
         factory.register("JSON.MGET", JsonMGetCommand);
