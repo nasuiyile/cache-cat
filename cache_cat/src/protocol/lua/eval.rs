@@ -24,8 +24,8 @@ pub struct EvalParams {
     pub keys: Vec<Bytes>,
     /// Arguments
     pub args: Vec<Bytes>,
-    /// RESP protocol version of the calling client (2 or 3). Controls the
-    /// Lua -> RESP conversion of the script's return value, like Redis.
+    /// Calling client's protocol, retained in the replicated request.
+    /// Lua uses its own per-invocation RESP mode during execution.
     #[serde(default = "default_eval_proto")]
     pub proto: u8,
 }
@@ -207,7 +207,7 @@ mod tests {
     use tokio::sync::broadcast;
 
     #[tokio::test]
-    async fn queued_eval_preserves_client_response_protocol() {
+    async fn queued_eval_uses_each_scripts_own_resp_mode() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.raft.log_path = dir.path().to_str().unwrap().to_owned();
@@ -232,7 +232,12 @@ mod tests {
                 .execute(&mut client, &[Value::SimpleString("MULTI".into())], &server)
                 .await
                 .unwrap();
-            for script in ["return true", "return false"] {
+            for script in [
+                "return true",
+                "return false",
+                "redis.setresp(3); return {true, false}",
+                "return redis.call('GETDEL', 'missing')",
+            ] {
                 let items = ["EVAL", script, "0"]
                     .map(|part| Value::BulkString(Some(Bytes::copy_from_slice(part.as_bytes()))));
                 let reply = EvalCommand
@@ -261,9 +266,9 @@ mod tests {
                 true,
             );
             let expected = if proto == 3 {
-                b"*2\r\n#t\r\n#f\r\n".as_slice()
+                b"*4\r\n:1\r\n_\r\n*2\r\n#t\r\n#f\r\n_\r\n".as_slice()
             } else {
-                b"*2\r\n:1\r\n$-1\r\n".as_slice()
+                b"*4\r\n:1\r\n$-1\r\n*2\r\n:1\r\n:0\r\n$-1\r\n".as_slice()
             };
             assert_eq!(reply.encode_proto(proto), expected);
         }
@@ -316,6 +321,45 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn lua_booleans_follow_the_final_script_mode_at_every_depth() {
+        let cache = MyCache::new(1).unwrap();
+        // The miss becomes false at call time. Its eventual reply type is
+        // determined at return time, even if setresp changed in between.
+        let cases: &[(&[u8], &[u8], &[u8])] = &[
+            (
+                b"local v = redis.call('GETDEL', 'missing'); redis.setresp(3); return {true, {v}}",
+                b"*2\r\n:1\r\n*1\r\n:0\r\n",
+                b"*2\r\n#t\r\n*1\r\n#f\r\n",
+            ),
+            (
+                b"redis.setresp(3); redis.setresp(2); return {true, {false}}",
+                b"*2\r\n:1\r\n*1\r\n$-1\r\n",
+                b"*2\r\n:1\r\n*1\r\n_\r\n",
+            ),
+            (
+                b"redis.setresp(3); return redis.pcall('GETDEL', 'missing')",
+                b"$-1\r\n",
+                b"_\r\n",
+            ),
+            (
+                b"return {redis.call('GET', 'missing'), redis.pcall('GETDEL', 'missing')}",
+                b"*2\r\n$-1\r\n$-1\r\n",
+                b"*2\r\n_\r\n_\r\n",
+            ),
+        ];
+        for &(script, resp2, resp3) in cases {
+            for (proto, expected) in [(2, resp2), (3, resp3)] {
+                let reply = execute_proto(&cache, &[b"EVAL", script, b"0"], proto);
+                assert_eq!(
+                    reply.encode_proto(proto),
+                    expected,
+                    "RESP{proto}: {script:?}"
+                );
+            }
+        }
     }
 
     #[test]

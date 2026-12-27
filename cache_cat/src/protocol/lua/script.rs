@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(
             cache
                 .lua_env
-                .exec_lua(cache, &loaded, &[], &[], &mut update, 2)
+                .exec_lua(cache, &loaded, &[], &[], &mut update)
                 .unwrap()
                 .encode(),
             b"$1\r\n\xff\r\n"

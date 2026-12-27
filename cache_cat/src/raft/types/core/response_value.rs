@@ -541,14 +541,13 @@ impl Value {
     /// Convert a Lua script return value into a reply, following Redis
     /// "Lua -> RESP" conversion rules (`script_lua.c::luaReplyToRedisReply`).
     ///
-    /// `proto` is the RESP version of the *calling client*: Lua booleans
-    /// convert to RESP3 booleans for RESP3 clients, but to `:1` / null for
-    /// RESP2 clients — exactly like Redis.
-    pub fn from_lua(lua_val: LuaValue, proto: u8) -> Result<Value, ProtocolError> {
+    /// The script's final RESP mode controls boolean conversion at every
+    /// nesting level. The connection encodes the resulting reply for its client.
+    pub fn from_lua(lua_val: LuaValue, script_resp: u8) -> Result<Value, ProtocolError> {
         match lua_val {
             LuaValue::Nil => Ok(Value::Null),
             LuaValue::Boolean(b) => {
-                if proto == 3 {
+                if script_resp == 3 {
                     Ok(Value::Boolean(b))
                 } else if b {
                     Ok(Value::Integer(1))
@@ -624,7 +623,10 @@ impl Value {
                     let mut pairs = Vec::new();
                     for entry in map.pairs::<LuaValue, LuaValue>() {
                         let (k, v) = entry?;
-                        pairs.push((Value::from_lua(k, proto)?, Value::from_lua(v, proto)?));
+                        pairs.push((
+                            Value::from_lua(k, script_resp)?,
+                            Value::from_lua(v, script_resp)?,
+                        ));
                     }
                     return Ok(Value::Map(pairs));
                 }
@@ -634,7 +636,7 @@ impl Value {
                     let mut members = Vec::new();
                     for entry in set.pairs::<LuaValue, LuaValue>() {
                         let (k, _) = entry?;
-                        members.push(Value::from_lua(k, proto)?);
+                        members.push(Value::from_lua(k, script_resp)?);
                     }
                     return Ok(Value::Set(members));
                 }
@@ -648,7 +650,7 @@ impl Value {
                     if item.is_nil() {
                         break;
                     }
-                    values.push(Value::from_lua(item, proto)?);
+                    values.push(Value::from_lua(item, script_resp)?);
                     i += 1;
                 }
                 Ok(Value::Array(Some(values)))

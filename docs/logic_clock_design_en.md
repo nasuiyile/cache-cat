@@ -196,6 +196,8 @@ return {field, ARGV[1]}
 
 A standalone read can use only the read logical clock; it cannot use the write logical clock. A Lua script is treated as a write command and therefore carries a write logical clock. While executing a Lua script, all read logical clocks are converted to the write logical clock so every node produces the same result.
 
+Each script starts in RESP2 mode. A change made with `redis.setresp` lasts only for that invocation, even within a transaction. Each replica converts command results for the script using the mode at the time of the call. It converts the script's return value, including nested values, using the final mode. The connection codec applies the client's protocol when encoding the reply.
+
 Random reads inside Lua/EXEC use the replicated logical clock with the key as the seed for a fixed RNG. The snapshot captures the write logical clock and the dense Set member and Hash field sequences at the same log boundary. Restoration evaluates absolute expiration times at that clock. Later Raft entries advance the clock as they are replayed. SRANDMEMBER and HRANDFIELD sample these arrays through read-only indices; SMEMBERS, HGETALL, HKEYS and HVALS enumerate them directly. These commands need no sorting and do not change the stored sequences while reading. Reads whose order still depends on local bucket layout, such as HSCAN/SSCAN, retain their sorted deterministic execution path. Ordinary random reads use thread-local randomness.
 
 The overall framework is:

@@ -303,11 +303,11 @@ mod tests {
                 update_type: &mut update_type,
             };
             let reply = do_request(&replica, operation, &mut update, true);
-            let expected = format!(
-                "*2\r\n-NOSCRIPT No matching script. Please use EVAL.\r\n{}",
-                if proto == 3 { "#t\r\n" } else { ":1\r\n" }
+            // The loaded script uses the default script protocol for both clients.
+            assert_eq!(
+                reply.encode_proto(proto),
+                b"*2\r\n-NOSCRIPT No matching script. Please use EVAL.\r\n:1\r\n"
             );
-            assert_eq!(reply.encode_proto(proto), expected.as_bytes());
             assert!(
                 replica.databases[1]
                     .mocha

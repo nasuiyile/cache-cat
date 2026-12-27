@@ -11,6 +11,7 @@ use lru::LruCache;
 use mlua::prelude::LuaError;
 use mlua::{HookTriggers, Lua, Value as LuaValue, Variadic, VmState};
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -95,15 +96,12 @@ impl LuaEnv {
         keys: &[Bytes],
         args: &[Bytes],
         update: &mut Update,
-        proto: u8,
     ) -> Result<Value, ProtocolError> {
         self.interrupt_flag.store(false, Ordering::SeqCst);
 
-        // RESP version used for `redis.call()` results seen *by the script*.
-        // Redis defaults this to 2 and lets scripts opt in to RESP3-shaped
-        // Lua values with `redis.setresp(3)`. This is independent from the
-        // calling client's protocol version (`proto`).
-        let script_resp = Arc::new(std::sync::atomic::AtomicU8::new(2));
+        // Each invocation starts in RESP2. The scoped callbacks run serially
+        // and share the same mode with conversion of the final Lua result.
+        let script_resp = Cell::new(2);
 
         // 2. Set hooks
         // HookTriggers::default().every_count(1000) Triggered every 1000 instructions executed
@@ -125,9 +123,9 @@ impl LuaEnv {
         // allowing multiple closures to capture the same object
         let update_ptr: *mut Update = update;
         let res = self.lua.scope(|scope| -> mlua::Result<LuaValue> {
+            let script_resp = &script_resp;
             // ---- redis.call ----
             // Errors will be thrown directly upwards, interrupting script execution
-            let call_resp = script_resp.clone();
             let redis_call =
                 scope.create_function_mut(move |_lua_ctx, args: Variadic<mlua::String>| {
                     if args.is_empty() {
@@ -153,7 +151,7 @@ impl LuaEnv {
                         .raft_command
                         .parse_request(&vec)
                         .map_err(LuaError::external)?;
-                    let proto = call_resp.load(Ordering::Relaxed);
+                    let proto = script_resp.get();
                     set_reply_protocol(&mut operation, proto);
                     let value = do_request(cache, operation, update, false);
                     if let Value::Error(e) = value {
@@ -165,7 +163,6 @@ impl LuaEnv {
             // ---- redis.pcall ----
             // Errors will be packaged as {err="..."} and returned to Lua,
             // and the script can continue to execute
-            let pcall_resp = script_resp.clone();
             let redis_pcall =
                 scope.create_function_mut(move |_lua_ctx, args: Variadic<mlua::String>| {
                     if args.is_empty() {
@@ -183,7 +180,7 @@ impl LuaEnv {
 
                     match self.raft_command.parse_request(&vec) {
                         Ok(mut operation) => {
-                            let proto = pcall_resp.load(Ordering::Relaxed);
+                            let proto = script_resp.get();
                             set_reply_protocol(&mut operation, proto);
                             do_request(cache, operation, update, false)
                                 .into_lua_value(&self.lua, proto)
@@ -197,14 +194,11 @@ impl LuaEnv {
                 })?;
 
             // ---- redis.setresp ----
-            // Selects the RESP version (2 or 3) used to convert the results
-            // of redis.call/redis.pcall into Lua values, like Redis.
-            let setresp_resp = script_resp.clone();
             let redis_setresp = scope.create_function(move |_lua_ctx, ver: i64| {
                 if ver != 2 && ver != 3 {
                     return Err(LuaError::external("RESP version must be 2 or 3"));
                 }
-                setresp_resp.store(ver as u8, Ordering::Relaxed);
+                script_resp.set(ver as u8);
                 Ok(())
             })?;
 
@@ -276,9 +270,8 @@ impl LuaEnv {
         });
         self.interrupt_flag.store(true, Ordering::SeqCst);
 
-        // Map Lua return values back to the internal Value type, following
-        // the Lua -> RESP conversion rules for the calling client's protocol.
-        Value::from_lua(res?, proto)
+        // The connection codec applies the client's wire protocol later.
+        Value::from_lua(res?, script_resp.get())
     }
 
     /// Retrieve compiled functions from cache,

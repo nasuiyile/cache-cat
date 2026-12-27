@@ -1444,7 +1444,7 @@ fn json_lua_expanded_reads_follow_redis_setresp_for_call_and_pcall() {
         1_000,
         None,
     );
-    assert_eq!(reply.encode_proto(3), b"#t\r\n");
+    assert_eq!(reply.encode_proto(3), b":1\r\n");
 }
 
 #[test]
