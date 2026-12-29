@@ -8,6 +8,7 @@ use crate::raft::types::core::mocha::read_command::ReadCommand;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::core::value_object::ValueObject;
 use crate::raft::types::entry::read_operation::ReadOperation;
+use crate::raft::types::entry::request::{Operation, RedisOperation};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -32,10 +33,24 @@ impl Display for GetRangeParams {
     }
 }
 
+// SUBSTR shares GETRANGE's read operation. Only errors need the original name.
+#[cold]
+fn is_substr(items: &[Value]) -> bool {
+    items
+        .first()
+        .and_then(Value::as_str_lossy)
+        .is_some_and(|name| name.eq_ignore_ascii_case("SUBSTR"))
+}
+
 impl GetRangeParams {
     fn parse(items: &[Value]) -> Result<Self, ProtocolError> {
         if items.len() != 4 {
-            return Err(ProtocolError::WrongArgCount("getrange"));
+            let command = if is_substr(items) {
+                "substr"
+            } else {
+                "getrange"
+            };
+            return Err(ProtocolError::WrongArgCount(command));
         }
         let key = items[1]
             .string_bytes_clone()
@@ -110,7 +125,15 @@ impl Command for GetRangeCommand {
         server: &RedisServer,
     ) -> Result<Value, CacheCatError> {
         if let Some(queue) = client.transaction_queue.as_mut() {
-            queue.push(self.raft_request(items)?);
+            queue.push(match self.raft_request(items) {
+                Ok(op) => op,
+                // Redis checks arity at queue time but parses offsets at EXEC.
+                // Defer SUBSTR's integer error without changing GETRANGE's queue policy.
+                Err(e @ ProtocolError::NotAnInteger) if is_substr(items) => {
+                    Operation::Redis(RedisOperation::RedisReply(e.into()))
+                }
+                Err(e) => return Err(e.into()),
+            });
             return Ok(Value::queued());
         }
         server
@@ -123,7 +146,6 @@ impl Command for GetRangeCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raft::types::entry::request::Operation;
 
     fn params(start: i64, end: i64) -> GetRangeParams {
         GetRangeParams {
@@ -188,6 +210,27 @@ mod tests {
                 b"$4\r\n\0\xff\xe4\xb8\r\n"
             );
         }
+    }
+
+    #[test]
+    fn substr_uses_the_same_read_operation_as_getrange() {
+        let factory = crate::protocol::raft_command::RaftCommandFactory::init_lua();
+        let args = [
+            Value::SimpleString("sUbStR".into()),
+            Value::BulkString(Some(Bytes::from_static(b"key\0\xff"))),
+            Value::BulkString(Some("-9223372036854775808".into())),
+            Value::BulkString(Some("9223372036854775807".into())),
+        ];
+        let Operation::Read(ReadOperation::GetRange(range)) = factory.parse_request(&args).unwrap()
+        else {
+            panic!("SUBSTR must reuse the GETRANGE read operation");
+        };
+        assert_eq!(range.key.as_ref(), b"key\0\xff");
+        assert_eq!((range.start, range.end), (i64::MIN, i64::MAX));
+        assert_eq!(
+            factory.parse_request(&args[..3]).unwrap_err(),
+            ProtocolError::WrongArgCount("substr")
+        );
     }
 
     #[test]

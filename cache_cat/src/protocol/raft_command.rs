@@ -199,6 +199,7 @@ impl RaftCommandFactory {
         factory.register("GET", GetCommand);
         factory.register("GETDEL", GetDelCommand);
         factory.register("GETRANGE", GetRangeCommand);
+        factory.register("SUBSTR", GetRangeCommand);
         factory.register("JSON.GET", JsonGetCommand);
         factory.register("JSON.MGET", JsonMGetCommand);
         factory.register("JSON.TYPE", JsonTypeCommand);

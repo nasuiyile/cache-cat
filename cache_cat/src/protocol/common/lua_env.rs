@@ -41,6 +41,21 @@ fn set_reply_protocol(operation: &mut Operation, proto: u8) {
     }
 }
 
+#[cold]
+fn script_parse_error(lua: &Lua, error: ProtocolError) -> ProtocolError {
+    // Redis 6.2 reports the caller's location for dispatch errors. A script
+    // can persist redis.pcall(...).err, so never expose a node-local path.
+    let ProtocolError::WrongArgCount("substr") = error else {
+        return error;
+    };
+    const MESSAGE: &str = "Wrong number of args calling Redis command From Lua script";
+    match lua.inspect_stack(1, |frame| frame.current_line()) {
+        Some(Some(line)) => ProtocolError::response(format!("@user_script: {line}: {MESSAGE}")),
+        Some(None) => ProtocolError::response(format!("=[C]: -1: {MESSAGE}")),
+        None => ProtocolError::response(MESSAGE),
+    }
+}
+
 impl LuaEnv {
     // Return whether the current execution is in progress
     pub fn interrupt(&self) -> bool {
@@ -127,7 +142,7 @@ impl LuaEnv {
             // ---- redis.call ----
             // Errors will be thrown directly upwards, interrupting script execution
             let redis_call =
-                scope.create_function_mut(move |_lua_ctx, args: Variadic<mlua::String>| {
+                scope.create_function_mut(move |lua, args: Variadic<mlua::String>| {
                     if args.is_empty() {
                         return Err(LuaError::external(
                             "redis.call requires at least one argument",
@@ -150,7 +165,7 @@ impl LuaEnv {
                     let mut operation = self
                         .raft_command
                         .parse_request(&vec)
-                        .map_err(LuaError::external)?;
+                        .map_err(|error| LuaError::external(script_parse_error(lua, error)))?;
                     let proto = script_resp.get();
                     set_reply_protocol(&mut operation, proto);
                     let value = do_request(cache, operation, update, false);
@@ -164,7 +179,7 @@ impl LuaEnv {
             // Errors will be packaged as {err="..."} and returned to Lua,
             // and the script can continue to execute
             let redis_pcall =
-                scope.create_function_mut(move |_lua_ctx, args: Variadic<mlua::String>| {
+                scope.create_function_mut(move |lua, args: Variadic<mlua::String>| {
                     if args.is_empty() {
                         return Err(LuaError::external(
                             "redis.pcall requires at least one argument",
@@ -187,7 +202,7 @@ impl LuaEnv {
                         }
                         Err(e) => {
                             let err_table = self.lua.create_table()?;
-                            err_table.set("err", e.to_string())?;
+                            err_table.set("err", script_parse_error(lua, e).to_string())?;
                             Ok(LuaValue::Table(err_table))
                         }
                     }

@@ -356,14 +356,14 @@ fn dense_reads_preserve_unsorted_sequences_and_sampling_never_mutates_inputs() {
 }
 
 #[test]
-fn getrange_in_exec_and_lua_uses_replicated_clock_after_restore() {
+fn getrange_and_substr_in_exec_and_lua_use_replicated_clock_after_restore() {
     use crate::protocol::string::getrange::GetRangeParams;
 
     for proto in [2, 3] {
         let caches = replicas();
         for (clock, expected) in [(4_000, b"alu".as_slice()), (10_000, b"".as_slice())] {
             let mut eval = EvalParams::new(
-                "local value = redis.call('GETRANGE', KEYS[1], 1, -2); redis.call('SET', KEYS[2], value); return {value, redis.call('GETRANGE', KEYS[3], 0, -1)}".into(),
+                "local value = redis.call('SUBSTR', KEYS[1], 1, -2); redis.call('SET', KEYS[2], value); return {value, redis.call('GETRANGE', KEYS[3], 0, -1)}".into(),
                 3,
                 vec!["input:\0".into(), "saved:range".into(), "input:expired".into()],
                 Vec::new(),

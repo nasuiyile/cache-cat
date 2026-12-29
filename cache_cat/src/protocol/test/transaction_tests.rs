@@ -254,12 +254,100 @@ async fn getrange_dispatches_through_raft_reads_exec_and_lua() {
 }
 
 #[tokio::test]
-async fn getrange_parse_errors_abort_exec_before_raft() {
+async fn substr_dispatches_through_raft_reads_exec_and_lua() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    initialize_single_node(&node).await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["SET", "k", "a\0中b"])
+            .await
+            .encode(),
+        b"+OK\r\n"
+    );
+    let metadata = &node.app.state_machine.data.raft_meta_data;
+    let after_set = metadata.lock().await.last_applied_log_id;
+    for (args, expected) in [
+        (
+            &["sUbStR", "k", "1", "-3"],
+            b"$3\r\n\0\xe4\xb8\r\n".as_slice(),
+        ),
+        (&["SUBSTR", "missing", "0", "-1"], b"$0\r\n\r\n"),
+        (&["SUBSTR", "k", "-9", "-10"], b"$0\r\n\r\n"),
+        (
+            &["SUBSTR", "k", "+1", "2"],
+            b"-ERR value is not an integer or out of range\r\n",
+        ),
+    ] {
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, args)
+                .await
+                .encode(),
+            expected,
+            "{args:?}"
+        );
+    }
+    assert_eq!(metadata.lock().await.last_applied_log_id, after_set);
+
+    queue_transaction(
+        &server,
+        &mut client,
+        &mut replies,
+        &[
+            &["SET", "k", "-12345"],
+            &["SUBSTR", "k", "0", "2"],
+            &["SUBSTR", "k", "01", "-1"],
+            &["SUBSTR", "k", "0", "9223372036854775808"],
+            &["HSET", "h", "f", "v"],
+            &["SUBSTR", "h", "5", "0"],
+            &["SET", "k", "world"],
+            &["SUBSTR", "k", "-3", "-1"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["EXEC"])
+            .await
+            .encode(),
+        b"*8\r\n+OK\r\n$3\r\n-12\r\n\
+          -ERR value is not an integer or out of range\r\n\
+          -ERR value is not an integer or out of range\r\n:1\r\n\
+          -WRONGTYPE Operation against a key holding the wrong kind of value\r\n\
+          +OK\r\n$3\r\nrld\r\n"
+    );
+    let script = "return {
+        redis.call('sUbStR', KEYS[1], 1, -2),
+        redis.pcall('SUBSTR', KEYS[1], '00', 1),
+        redis.pcall('SUBSTR', KEYS[1], 0)
+    }";
+    assert_eq!(
+        round_trip(
+            &server,
+            &mut client,
+            &mut replies,
+            &["EVAL", script, "1", "k"]
+        )
+        .await
+        .encode(),
+        b"*3\r\n$3\r\norl\r\n-ERR value is not an integer or out of range\r\n\
+          -@user_script: 4: Wrong number of args calling Redis command From Lua script\r\n"
+    );
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn getrange_and_substr_queue_errors_abort_exec_before_raft() {
     let (_dir, node, server, mut client, mut replies) = test_connection().await;
     for (parts, expected) in [
         (
             vec!["GETRANGE", "k", "0"],
             b"-ERR wrong number of arguments for 'getrange' command\r\n".as_slice(),
+        ),
+        (
+            vec!["sUbStR", "k", "0"],
+            b"-ERR wrong number of arguments for 'substr' command\r\n".as_slice(),
+        ),
+        (
+            vec!["SUBSTR", "k", "0", "1", "extra"],
+            b"-ERR wrong number of arguments for 'substr' command\r\n".as_slice(),
         ),
         (
             vec!["GETRANGE", "k", "+1", "2"],
