@@ -198,6 +198,8 @@ A standalone read can use only the read logical clock; it cannot use the write l
 
 Each script starts in RESP2 mode. A change made with `redis.setresp` lasts only for that invocation, even within a transaction. Each replica converts command results for the script using the mode at the time of the call. It converts the script's return value, including nested values, using the final mode. The connection codec applies the client's protocol when encoding the reply.
 
+Scripts can branch on a protected command's error and write the result. Both Lua call paths therefore share command validation and execution. Replicas distinguish errors detected before dispatch from errors raised by a command using the same arguments. Only an uncaught command error needs the script identifier and source line. The identifier is computed from the replicated script body without consulting the local script cache.
+
 Random reads inside Lua/EXEC use the replicated logical clock with the key as the seed for a fixed RNG. The snapshot captures the write logical clock and the dense Set member and Hash field sequences at the same log boundary. Restoration evaluates absolute expiration times at that clock. Later Raft entries advance the clock as they are replayed. SRANDMEMBER and HRANDFIELD sample these arrays through read-only indices; SMEMBERS, HGETALL, HKEYS and HVALS enumerate them directly. These commands need no sorting and do not change the stored sequences while reading. Reads whose order still depends on local bucket layout, such as HSCAN/SSCAN, retain their sorted deterministic execution path. Ordinary random reads use thread-local randomness.
 
 The overall framework is:

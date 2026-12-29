@@ -1543,8 +1543,10 @@ fn cms_incrby_keeps_replicas_identical_whether_or_not_they_are_snapshotting() {
     );
     clock += 1;
     let reply = text(apply(&plain, failing.clone(), clock, None));
-    assert!(reply.starts_with("-ERR"), "{reply}");
-    assert!(reply.contains("CMS: key does not exist"), "{reply}");
+    assert_eq!(
+        reply,
+        "-CMS: key does not exist script: fd29a015c5958c8ec623ed00bd61b57aedb3e266, on @user_script:1.\r\n"
+    );
     let recorded = run_snapshot.state();
     let snapshot = Some(&mut run_snapshot);
     assert_eq!(text(apply(&snapshotting, failing, clock, snapshot)), reply);

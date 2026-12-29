@@ -141,6 +141,7 @@ impl fmt::Display for Request {
                 ReadOperation::Type(req) => write!(f, "Type: {}", req),
                 ReadOperation::LIndex(req) => write!(f, "LIndex: {}", req),
                 ReadOperation::SIsMember(req) => write!(f, "SIsMember: {}", req),
+                ReadOperation::SMIsMember(req) => write!(f, "SMIsMember: {}", req),
                 ReadOperation::HExists(req) => write!(f, "HExists: {}", req),
                 ReadOperation::PTtl(req) => write!(f, "Pttl: {}", req),
                 ReadOperation::Ttl(req) => write!(f, "Ttl: {}", req),

@@ -61,6 +61,7 @@ fn read_request_inner<const REPLICATED: bool>(
         ReadOperation::Type(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::LIndex(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::SIsMember(param) => my_cache.execute_read(param, db_number, read_clock),
+        ReadOperation::SMIsMember(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::HExists(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::PTtl(param) => my_cache.execute_read(param, db_number, read_clock),
         ReadOperation::Ttl(param) => my_cache.execute_read(param, db_number, read_clock),

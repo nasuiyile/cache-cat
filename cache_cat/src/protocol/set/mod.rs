@@ -7,6 +7,7 @@ pub mod sinter;
 pub mod sinterstore;
 pub mod sismember;
 pub mod smembers;
+pub mod smismember;
 pub mod spop;
 pub mod srandmember;
 pub mod srem;
@@ -14,12 +15,33 @@ pub mod sscan;
 pub mod sunion;
 pub mod sunionstore;
 
-/// Keep replicated reads independent of each node's hash-table iteration order.
-fn canonical_set_reply(
-    mut reply: crate::raft::types::core::response_value::Value,
-) -> crate::raft::types::core::response_value::Value {
-    use crate::raft::types::core::response_value::Value;
+use crate::error::ProtocolError;
+use crate::raft::types::core::response_value::Value;
+use bytes::Bytes;
 
+/// Parse a key and one or more binary members, preserving order and duplicates.
+fn parse_key_members(
+    items: &[Value],
+    command: &'static str,
+) -> Result<(Bytes, Vec<Bytes>), ProtocolError> {
+    if items.len() < 3 {
+        return Err(ProtocolError::WrongArgCount(command));
+    }
+    let key = items[1]
+        .string_bytes_clone()
+        .ok_or(ProtocolError::InvalidArgument("key"))?;
+    let mut members = Vec::with_capacity(items.len() - 2);
+    for item in &items[2..] {
+        members.push(
+            item.string_bytes_clone()
+                .ok_or(ProtocolError::InvalidArgument("member"))?,
+        );
+    }
+    Ok((key, members))
+}
+
+/// Keep replicated reads independent of each node's hash-table iteration order.
+fn canonical_set_reply(mut reply: Value) -> Value {
     if let Value::Set(members) = &mut reply {
         members.sort_unstable_by(|left, right| match (left, right) {
             (Value::BulkString(Some(left)), Value::BulkString(Some(right))) => left.cmp(right),
@@ -33,12 +55,13 @@ fn canonical_set_reply(
 mod tests {
     use super::*;
     use crate::mocha::EntrySnapshot;
+    use crate::protocol::raft_command::{RaftCommand, RaftCommandFactory};
     use crate::raft::types::core::mocha::core::MyValue;
     use crate::raft::types::core::mocha::read_command::{MultiReadCommand, ReadCommand};
-    use crate::raft::types::core::response_value::Value;
     use crate::raft::types::core::structure::scan_set::ScanSet;
     use crate::raft::types::core::value_object::ValueObject;
-    use bytes::Bytes;
+    use crate::raft::types::entry::read_operation::ReadOperation;
+    use crate::raft::types::entry::request::Operation;
     use parking_lot::Mutex;
     use std::sync::Arc;
 
@@ -74,6 +97,72 @@ mod tests {
             Box::new(sunion::SUnionParams { keys: keys.clone() }),
             Box::new(sdiff::SDiffParams { keys }),
         ]
+    }
+
+    #[test]
+    fn set_member_commands_require_a_key_and_only_string_members() {
+        for (name, command) in [
+            ("sadd", &sadd::SAddCommand as &dyn RaftCommand),
+            ("srem", &srem::SRemCommand),
+            ("smismember", &smismember::SMIsMemberCommand),
+        ] {
+            let mut args = [name, "", "a", "b", "c"].map(|s| Value::BulkString(Some(s.into())));
+            for len in 0..3 {
+                assert_eq!(
+                    command.raft_request(&args[..len]).unwrap_err(),
+                    ProtocolError::WrongArgCount(name)
+                );
+            }
+            assert!(command.raft_request(&args[..3]).is_ok());
+            args[3] = Value::BulkString(None);
+            assert_eq!(
+                command.raft_request(&args).unwrap_err(),
+                ProtocolError::InvalidArgument("member")
+            );
+            args[1] = Value::Null;
+            assert_eq!(
+                command.raft_request(&args).unwrap_err(),
+                ProtocolError::InvalidArgument("key")
+            );
+        }
+    }
+
+    #[test]
+    fn smismember_preserves_binary_arguments_duplicates_and_request_order() {
+        let args: &[&[u8]] = &[
+            b"sMiSmEmBeR",
+            b"\0\xff",
+            b"",
+            b"01",
+            b"1",
+            b"\xff",
+            b"a\0",
+            b"",
+            b"01",
+        ];
+        let items = args
+            .iter()
+            .map(|arg| Value::BulkString(Some(Bytes::copy_from_slice(arg))))
+            .collect::<Vec<_>>();
+        let Operation::Read(ReadOperation::SMIsMember(query)) = RaftCommandFactory::init_lua()
+            .parse_request(&items)
+            .unwrap()
+        else {
+            panic!("expected a single-key SMISMEMBER read");
+        };
+        assert_eq!(query.key().as_ref(), args[1]);
+        for (capacity, reverse) in [(0, false), (1024, true)] {
+            let set = set_entry(&[b"a", b"", b"\xff", b"1"], capacity, reverse);
+            let before = bincode2::serialize(&set).unwrap();
+            let reply = query.execute(Some(set.clone()));
+            for proto in [2, 3] {
+                assert_eq!(
+                    reply.encode_proto(proto),
+                    b"*7\r\n:1\r\n:0\r\n:1\r\n:1\r\n:0\r\n:1\r\n:0\r\n"
+                );
+            }
+            assert_eq!(bincode2::serialize(&set).unwrap(), before);
+        }
     }
 
     #[test]

@@ -66,9 +66,7 @@ impl Command for ModuleCommand {
 impl RaftCommand for ModuleCommand {
     fn raft_request(&self, items: &[Value]) -> Result<Operation, ProtocolError> {
         if items.len() < 2 {
-            return Err(ProtocolError::response(
-                "ERR Wrong number of args calling Redis command From Lua script",
-            ));
+            return Err(ProtocolError::WrongArgCount("module"));
         }
         // Redis rejects MODULE in Lua before dispatching its subcommand.
         Err(ProtocolError::response(

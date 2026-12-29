@@ -85,6 +85,7 @@ use crate::protocol::set::sinter::SInterCommand;
 use crate::protocol::set::sinterstore::SInterStoreCommand;
 use crate::protocol::set::sismember::SIsMemberCommand;
 use crate::protocol::set::smembers::SMembersCommand;
+use crate::protocol::set::smismember::SMIsMemberCommand;
 use crate::protocol::set::spop::SPopCommand;
 use crate::protocol::set::srandmember::SRandMemberCommand;
 use crate::protocol::set::srem::SRemCommand;
@@ -261,6 +262,7 @@ impl RaftCommandFactory {
         factory.register("LREM", LRemCommand);
         factory.register("LSET", LSetCommand);
         factory.register("SISMEMBER", SIsMemberCommand);
+        factory.register("SMISMEMBER", SMIsMemberCommand);
         factory.register("HEXISTS", HExistsCommand);
         factory.register("DECRBY", DecrByCommand);
         factory.register("PTTL", PTtlCommand);

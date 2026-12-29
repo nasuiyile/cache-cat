@@ -85,6 +85,66 @@ async fn assert_all_scan_cuts(
 }
 
 #[tokio::test]
+async fn smismember_respects_read_and_replay_clocks_across_snapshot_cuts() {
+    use crate::raft::types::core::mocha::request_handler::read_request;
+
+    let cache = MyCache::new(2).unwrap();
+    apply(&cache, command(&["SADD", "s", "z", "a"]), 1, 10, None);
+    apply(&cache, command(&["PEXPIRE", "s", "100"]), 1, 10, None);
+    let mut run = SnapshotRun::begin(&cache);
+    let before = run.state();
+    let query = command(&["SMISMEMBER", "s", "z", "b", "z"]);
+    let Operation::Read(read) = query.clone() else {
+        panic!("expected a read");
+    };
+    let live = b"*3\r\n:1\r\n:0\r\n:1\r\n";
+    let absent = b"*3\r\n:0\r\n:0\r\n:0\r\n";
+    assert_eq!(read_request(&cache, read.clone(), 1, 109).encode(), live);
+    assert_eq!(read_request(&cache, read, 1, 110).encode(), absent);
+
+    // A later lease read cannot physically expire a key that is live at apply.
+    let exec = Operation::Redis(RedisOperation::RedisExec(ExecParams {
+        operations: vec![
+            QueuedOperation::new(0, query.clone()),
+            QueuedOperation::new(1, query),
+        ],
+    }));
+    assert_eq!(
+        apply(&cache, exec, 0, 109, Some(&mut run)).encode(),
+        [b"*2\r\n".as_slice(), absent, live].concat()
+    );
+    assert_eq!(
+        run.state(),
+        before,
+        "reads must preserve member order and TTL"
+    );
+
+    // Persist the answers so an incorrect reply on a restored replica changes state.
+    for (clock, dest, expected) in [(109, "before", live), (110, "at", absent)] {
+        let eval = Operation::Redis(RedisOperation::RedisEval(EvalParams::new(
+            "redis.setresp(3); local r = redis.call('SMISMEMBER', KEYS[1], 'z', 'b', 'z'); redis.call('SET', KEYS[2], table.concat(r, ',')); return r".into(),
+            2,
+            vec!["s".into(), dest.into()],
+            vec![],
+        )));
+        assert_eq!(
+            apply(&cache, eval, 1, clock, Some(&mut run)).encode(),
+            expected
+        );
+    }
+    for cut in 0..=run.len() {
+        let restored = run.recover_at(cut).await;
+        assert_eq!(entry(&restored, 1, "s"), None);
+        for (key, value) in [("before", "1,0,1"), ("at", "0,0,0")] {
+            assert_eq!(
+                entry(&restored, 1, key),
+                Some((None, LogicalValue::String(value.into())))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn getdel_uses_the_replicated_clock_and_preserves_the_snapshot_cut() {
     let cache = MyCache::new(2).unwrap();
     apply(&cache, command(&["SET", "k", "other-db"]), 0, 10, None);

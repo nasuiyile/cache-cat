@@ -108,6 +108,76 @@ async fn initialize_single_node(node: &RaftNode) {
 }
 
 #[tokio::test]
+async fn smismember_reads_the_set_at_its_position_in_exec() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    initialize_single_node(&node).await;
+    for (args, expected) in [
+        (
+            &["SMISMEMBER", "s", "x", "y"][..],
+            b"*2\r\n:0\r\n:0\r\n".as_slice(),
+        ),
+        (&["SADD", "s", "x"], b":1\r\n"),
+        (&["sMiSmEmBeR", "s", "x"], b"*1\r\n:1\r\n"),
+    ] {
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, args)
+                .await
+                .encode(),
+            expected,
+            "{args:?}"
+        );
+    }
+    assert!(matches!(
+        round_trip(&server, &mut client, &mut replies, &["HELLO", "3"]).await,
+        Value::Map(_)
+    ));
+    queue_transaction(
+        &server,
+        &mut client,
+        &mut replies,
+        &[
+            &["SMISMEMBER", "s", "x", "y", "x"],
+            &["SREM", "s", "x"],
+            &["SADD", "s", "y"],
+            &["SMISMEMBER", "s", "x", "y", "x"],
+            &["SET", "s", "text"],
+            &["SMISMEMBER", "s", "x"],
+            &["GET", "s"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["EXEC"])
+            .await
+            .encode_proto(3),
+        b"*7\r\n*3\r\n:1\r\n:0\r\n:1\r\n:1\r\n:1\r\n*3\r\n:0\r\n:1\r\n:0\r\n+OK\r\n\
+          -WRONGTYPE Operation against a key holding the wrong kind of value\r\n$4\r\ntext\r\n"
+    );
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn smismember_wrong_arity_aborts_exec_before_raft() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    for args in [&["SMISMEMBER"][..], &["SMISMEMBER", "s"]] {
+        queue_transaction(&server, &mut client, &mut replies, &[&["SADD", "s", "x"]]).await;
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, args)
+                .await
+                .encode(),
+            b"-ERR wrong number of arguments for 'smismember' command\r\n"
+        );
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, &["EXEC"])
+                .await
+                .encode(),
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        );
+    }
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn getdel_dispatches_through_raft_exec_and_lua() {
     let (_dir, node, server, mut client, mut replies) = test_connection().await;
     initialize_single_node(&node).await;
@@ -328,7 +398,7 @@ async fn substr_dispatches_through_raft_reads_exec_and_lua() {
         .await
         .encode(),
         b"*3\r\n$3\r\norl\r\n-ERR value is not an integer or out of range\r\n\
-          -@user_script: 4: Wrong number of args calling Redis command From Lua script\r\n"
+          -ERR Wrong number of args calling Redis command from script\r\n"
     );
     node.app.cluster.shutdown().await.unwrap();
 }
@@ -502,7 +572,7 @@ async fn module_list_is_queued_in_exec_and_rejected_in_lua() {
     assert_eq!(errors.len(), 4);
     assert_eq!(
         errors[0].encode(),
-        b"-ERR Wrong number of args calling Redis command From Lua script\r\n"
+        b"-ERR Wrong number of args calling Redis command from script\r\n"
     );
     for error in &errors[1..] {
         assert_eq!(
@@ -1152,7 +1222,7 @@ async fn incrbyfloat_dispatches_bulk_replies_in_resp2_resp3_exec_and_lua() {
         )
         .await
         .encode_proto(3),
-        b"*3\r\n-ERR wrong number of arguments for 'incrbyfloat' command\r\n-ERR value is not a valid float\r\n$3\r\n1.5\r\n"
+        b"*3\r\n-ERR Wrong number of args calling Redis command from script\r\n-ERR value is not a valid float\r\n$3\r\n1.5\r\n"
     );
     node.app.cluster.shutdown().await.unwrap();
 }

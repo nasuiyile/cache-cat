@@ -324,6 +324,61 @@ mod tests {
     }
 
     #[test]
+    fn lua_command_arity_errors_follow_redis_dispatch_rules() {
+        let cache = MyCache::new(1).unwrap();
+        let arity = b"-ERR Wrong number of args calling Redis command from script\r\n";
+        for script in [
+            "return redis.pcall('SMISMEMBER', 's')",
+            "return redis.pcall('GET', 'k', 'extra')",
+            "return redis.pcall('MSET', 'k')",
+            "return redis.pcall('HSET', 'h', 'f')",
+        ] {
+            assert_eq!(
+                execute(&cache, &[b"EVAL", script.as_bytes(), b"0"]).encode(),
+                arity
+            );
+        }
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"return redis.pcall()", b"-ERR Please specify at least one argument for this redis lib call\r\n"),
+            (b"return redis.pcall('SMISMEMBER').err", b"$58\r\nERR Wrong number of args calling Redis command from script\r\n"),
+            (b"return redis.pcall('MSET', 'k', 1, 'b')", b"-ERR wrong number of arguments for 'mset' command\r\n"),
+            (b"return redis.pcall('HSET', 'h', 'f', 'v', 'x')", b"-ERR wrong number of arguments for 'hset' command\r\n"),
+            (b"return redis.pcall('PING', 1, 2)", b"-ERR wrong number of arguments for 'ping' command\r\n"),
+            (b"return redis.pcall('ZRANK', 'z', 'm', 1, 2)", b"-ERR wrong number of arguments for 'zrank' command\r\n"),
+            (b"return redis.pcall('BITPOS', 'k', 1, 2, 3, 4, 5)", b"-ERR syntax error\r\n"),
+            (b"return redis.pcall('SPOP', 's', 1, 2)", b"-ERR syntax error\r\n"),
+            (b"local a=0\nreturn redis.call('SMISMEMBER','s')", b"-ERR Wrong number of args calling Redis command from script script: 81e0f7b0bc3d2228b4a490592e504bc1aa89c6c5, on @user_script:2.\r\n"),
+        ];
+        for &(script, expected) in cases {
+            assert_eq!(execute(&cache, &[b"EVAL", script, b"0"]).encode(), expected);
+        }
+    }
+
+    #[test]
+    fn protected_lua_calls_expose_redis_errors_and_preserve_success_results() {
+        let cache = MyCache::new(1).unwrap();
+        let script = br#"
+            local ok, e = pcall(redis.call, 'SMISMEMBER', 's')
+            local _, msg = xpcall(function() redis.call('GET') end, function(err) return err.err end)
+            redis.call('SET', 'saved', e)
+            local success, a, b, c = pcall(function() return 1, nil, 3 end)
+            return {ok, type(e), e == msg, success, a, type(b), c}
+        "#;
+        assert_eq!(
+            execute(&cache, &[b"EVAL", script, b"0"]).encode(),
+            b"*7\r\n$-1\r\n$6\r\nstring\r\n:1\r\n:1\r\n:1\r\n$3\r\nnil\r\n:3\r\n"
+        );
+        assert_eq!(
+            execute(
+                &cache,
+                &[b"EVAL", b"return redis.call('GET', 'saved')", b"0"]
+            )
+            .encode(),
+            b"$58\r\nERR Wrong number of args calling Redis command from script\r\n"
+        );
+    }
+
+    #[test]
     fn lua_booleans_follow_the_final_script_mode_at_every_depth() {
         let cache = MyCache::new(1).unwrap();
         // The miss becomes false at call time. Its eventual reply type is

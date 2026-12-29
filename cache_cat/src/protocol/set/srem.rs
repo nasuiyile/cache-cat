@@ -16,47 +16,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fmt::Display;
 
-struct SRemArgs {
-    key: Bytes,
-    members: Vec<Bytes>,
-}
-
 pub struct SRemCommand;
-
-impl SRemCommand {
-    fn parse_args(items: &[Value]) -> Result<SRemArgs, ProtocolError> {
-        if items.len() < 3 {
-            return Err(ProtocolError::WrongArgCount("srem"));
-        }
-
-        // Parse key
-        let key = items[1]
-            .string_bytes_clone()
-            .ok_or(ProtocolError::InvalidArgument("key"))?;
-
-        // Parse members
-        let members = items
-            .iter()
-            .skip(2)
-            .map_while(Value::string_bytes_clone)
-            .collect::<Vec<_>>();
-
-        if members.len() < items.len() - 2 {
-            return Err(ProtocolError::InvalidArgument("member"));
-        }
-
-        Ok(SRemArgs { key, members })
-    }
-}
 
 impl RaftCommand for SRemCommand {
     fn raft_request(&self, items: &[Value]) -> Result<Operation, ProtocolError> {
-        let params = Self::parse_args(items)?;
-
-        Ok(Operation::Base(SRem(SRemReq {
-            key: params.key,
-            members: params.members,
-        })))
+        let (key, members) = super::parse_key_members(items, "srem")?;
+        Ok(Operation::Base(SRem(SRemReq { key, members })))
     }
 }
 

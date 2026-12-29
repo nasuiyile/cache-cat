@@ -8,6 +8,16 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::fmt;
 
+pub(crate) fn script_sha1(script: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut hex = String::with_capacity(40);
+    for byte in Sha1::digest(script) {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 /// SCRIPT LOAD args
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptLoadParams {
@@ -284,15 +294,7 @@ impl Command for ScriptCommand {
         let param = ScriptParam::parse(items)?;
         let value = match param {
             ScriptParam::Load(v) => {
-                let mut hasher = Sha1::new();
-                hasher.update(&v.script);
-
-                let hash = hasher.finalize();
-
-                let sha1_hex = hash
-                    .iter()
-                    .map(|b| format!("{:02x}", b))
-                    .collect::<String>();
+                let sha1_hex = script_sha1(&v.script);
 
                 server
                     .app

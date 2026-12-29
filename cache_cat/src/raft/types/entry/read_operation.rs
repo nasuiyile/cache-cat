@@ -49,6 +49,7 @@ use crate::protocol::set::sdiff::SDiffParams;
 use crate::protocol::set::sinter::SInterParams;
 use crate::protocol::set::sismember::SIsMemberParams;
 use crate::protocol::set::smembers::SMembersParams;
+use crate::protocol::set::smismember::SMIsMemberParams;
 use crate::protocol::set::sscan::SScanParams;
 use crate::protocol::set::srandmember::SRandMemberParams;
 use crate::protocol::set::sunion::SUnionParams;
@@ -148,4 +149,5 @@ pub enum ReadOperation {
     TDigestCdf(TDigestCdfParams),
     TDigestInfo(TDigestInfoParams),
     CmsQuery(CmsQueryParams),
+    SMIsMember(SMIsMemberParams),
 }

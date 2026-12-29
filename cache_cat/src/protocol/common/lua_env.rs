@@ -1,4 +1,5 @@
 use crate::error::ProtocolError;
+use crate::protocol::lua::script::script_sha1;
 use crate::protocol::raft_command::RaftCommandFactory;
 use crate::raft::types::core::mocha::core::{MyCache, Update};
 use crate::raft::types::core::mocha::request_handler::do_request;
@@ -11,7 +12,7 @@ use lru::LruCache;
 use mlua::prelude::LuaError;
 use mlua::{HookTriggers, Lua, Value as LuaValue, Variadic, VmState};
 use parking_lot::Mutex;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -41,19 +42,86 @@ fn set_reply_protocol(operation: &mut Operation, proto: u8) {
     }
 }
 
+// Redis checks command arity before dispatch. Variadic commands can still
+// reject incomplete pairs or excess options in their own handlers.
 #[cold]
-fn script_parse_error(lua: &Lua, error: ProtocolError) -> ProtocolError {
-    // Redis 6.2 reports the caller's location for dispatch errors. A script
-    // can persist redis.pcall(...).err, so never expose a node-local path.
-    let ProtocolError::WrongArgCount("substr") = error else {
-        return error;
+fn script_argument_error(error: ProtocolError, argc: usize) -> Value {
+    let ProtocolError::WrongArgCount(name) = error else {
+        return error.into();
     };
-    const MESSAGE: &str = "Wrong number of args calling Redis command From Lua script";
-    match lua.inspect_stack(1, |frame| frame.current_line()) {
-        Some(Some(line)) => ProtocolError::response(format!("@user_script: {line}: {MESSAGE}")),
-        Some(None) => ProtocolError::response(format!("=[C]: -1: {MESSAGE}")),
-        None => ProtocolError::response(MESSAGE),
+    match (name, argc) {
+        ("ping", _)
+        | ("lpop" | "rpop", 2..)
+        | ("mset" | "zrank" | "zrevrank", 3..)
+        | ("hset" | "hmset", 4..)
+        | ("xadd" | "xgroup|create", 5..) => error.into(),
+        ("spop", 4..) | ("bitpos", 7..) | ("flushdb" | "flushall", _) => {
+            ProtocolError::SyntaxError.into()
+        }
+        // Module commands validate arguments inside the module.
+        _ if name.contains('.') => error.into(),
+        _ => Value::error("ERR Wrong number of args calling Redis command from script"),
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct CallError {
+    message: String,
+    line: usize,
+}
+
+impl CallError {
+    fn from_callback(error: &LuaError) -> Option<&Self> {
+        let LuaError::CallbackError { cause, .. } = error else {
+            return None;
+        };
+        cause.downcast_ref()
+    }
+}
+
+#[cold]
+fn script_error(error: LuaError, script: &[u8]) -> ProtocolError {
+    if let Some(call) = CallError::from_callback(&error) {
+        return ProtocolError::response(format!(
+            "{} script: {}, on @user_script:{}.",
+            call.message,
+            script_sha1(script),
+            call.line
+        ));
+    }
+    error.into()
+}
+
+// mlua raises callback errors as userdata. Redis 7 exposes an error table to
+// xpcall and just its message to pcall. Keep native tracebacks out of script data.
+fn install_protected_calls(lua: &Lua) -> mlua::Result<()> {
+    let as_error = lua.create_function(|lua, value: LuaValue| {
+        if let LuaValue::Error(error) = &value
+            && let Some(call) = CallError::from_callback(error)
+        {
+            let table = lua.create_table()?;
+            table.set("err", call.message.as_str())?;
+            return Ok(LuaValue::Table(table));
+        }
+        Ok(value)
+    })?;
+    lua.load(
+        r#"
+        local native, native_x, kind, as_error = pcall, xpcall, type, ...
+        local function finish(ok, ...)
+            if ok then return true, ... end
+            local e = as_error(...)
+            if kind(e) == 'table' and kind(e.err) == 'string' then e = e.err end
+            return false, e
+        end
+        function pcall(...) return finish(native(...)) end
+        function xpcall(f, handler)
+            return native_x(f, function(e) return handler(as_error(e)) end)
+        end
+    "#,
+    )
+    .call(as_error)
 }
 
 impl LuaEnv {
@@ -77,6 +145,7 @@ impl LuaEnv {
         globals.set("debug", LuaValue::Nil)?;
         globals.set("coroutine", LuaValue::Nil)?;
         globals.set("load", LuaValue::Nil)?;
+        install_protected_calls(&lua)?;
 
         // Initialize LRU cache with a capacity of 500
         let cache =
@@ -98,12 +167,6 @@ impl LuaEnv {
     /// * `keys`    - KEYS table passed to script (subscripts starting from 1)
     /// * `args`    - ARGV table passed to script (subscript starting from 1)
     /// * `update`  - Update object used to record modifications
-    ///
-    /// The Lua virtual machine of mlua only runs on one thread,
-    /// and the redis.call and redis.call Lua functions are not called simultaneously.
-    ///
-    /// Every time the script is executed, it is either in call or pcall,
-    /// and there is no possibility of concurrent access to update.
     pub fn exec_lua(
         &self,
         cache: &MyCache,
@@ -134,79 +197,41 @@ impl LuaEnv {
         )?;
 
         let func = self.get_or_compile_script(script)?;
-        // Convert &mut Update to a bare pointer,
-        // allowing multiple closures to capture the same object
-        let update_ptr: *mut Update = update;
+        let update = RefCell::new(update);
+        // Both callbacks execute the same command. Only redis.call raises errors.
+        let invoke = |args: Variadic<mlua::String>| {
+            if args.is_empty() {
+                return Value::error(
+                    "ERR Please specify at least one argument for this redis lib call",
+                );
+            }
+            let items: Vec<_> = args
+                .into_iter()
+                .map(|arg| Value::BulkString(Some(Bytes::copy_from_slice(&arg.as_bytes()))))
+                .collect();
+            let mut operation = match self.raft_command.parse_request(&items) {
+                Ok(op) => op,
+                Err(error) => return script_argument_error(error, items.len()),
+            };
+            set_reply_protocol(&mut operation, script_resp.get());
+            do_request(cache, operation, &mut update.borrow_mut(), false)
+        };
         let res = self.lua.scope(|scope| -> mlua::Result<LuaValue> {
             let script_resp = &script_resp;
-            // ---- redis.call ----
-            // Errors will be thrown directly upwards, interrupting script execution
-            let redis_call =
-                scope.create_function_mut(move |lua, args: Variadic<mlua::String>| {
-                    if args.is_empty() {
-                        return Err(LuaError::external(
-                            "redis.call requires at least one argument",
-                        ));
-                    }
-                    let mut vec = Vec::new();
-                    for param in args {
-                        vec.push(Value::BulkString(Some(Bytes::copy_from_slice(
-                            &param.as_bytes(),
-                        ))));
-                    }
-
-                    // SAFETY:
-                    // - The Lua virtual machine is single threaded, and redis.call
-                    //   and redis.call will never be called concurrently.
-                    // - The mutable reference obtained here only exists during
-                    //   the current closure call and will not escape to the outside.
-                    let update = unsafe { &mut *update_ptr };
-
-                    let mut operation = self
-                        .raft_command
-                        .parse_request(&vec)
-                        .map_err(|error| LuaError::external(script_parse_error(lua, error)))?;
-                    let proto = script_resp.get();
-                    set_reply_protocol(&mut operation, proto);
-                    let value = do_request(cache, operation, update, false);
-                    if let Value::Error(e) = value {
-                        return Err(LuaError::external(e));
-                    }
-                    value.into_lua_value(&self.lua, proto)
-                })?;
-
-            // ---- redis.pcall ----
-            // Errors will be packaged as {err="..."} and returned to Lua,
-            // and the script can continue to execute
-            let redis_pcall =
-                scope.create_function_mut(move |lua, args: Variadic<mlua::String>| {
-                    if args.is_empty() {
-                        return Err(LuaError::external(
-                            "redis.pcall requires at least one argument",
-                        ));
-                    }
-                    let mut vec = Vec::new();
-                    for param in args {
-                        vec.push(Value::BulkString(Some(Bytes::copy_from_slice(
-                            &param.as_bytes(),
-                        ))));
-                    }
-                    let update = unsafe { &mut *update_ptr };
-
-                    match self.raft_command.parse_request(&vec) {
-                        Ok(mut operation) => {
-                            let proto = script_resp.get();
-                            set_reply_protocol(&mut operation, proto);
-                            do_request(cache, operation, update, false)
-                                .into_lua_value(&self.lua, proto)
-                        }
-                        Err(e) => {
-                            let err_table = self.lua.create_table()?;
-                            err_table.set("err", script_parse_error(lua, e).to_string())?;
-                            Ok(LuaValue::Table(err_table))
-                        }
-                    }
-                })?;
+            let redis_call = scope.create_function(move |lua, args| {
+                let value = invoke(args);
+                if let Value::Error(message) = value {
+                    let line = lua
+                        .inspect_stack(1, |frame| frame.current_line())
+                        .flatten()
+                        .unwrap_or(1);
+                    return Err(LuaError::external(CallError { message, line }));
+                }
+                value.into_lua_value(lua, script_resp.get())
+            })?;
+            let redis_pcall = scope.create_function(move |lua, args| {
+                invoke(args).into_lua_value(lua, script_resp.get())
+            })?;
 
             // ---- redis.setresp ----
             let redis_setresp = scope.create_function(move |_lua_ctx, ver: i64| {
@@ -286,7 +311,10 @@ impl LuaEnv {
         self.interrupt_flag.store(true, Ordering::SeqCst);
 
         // The connection codec applies the client's wire protocol later.
-        Value::from_lua(res?, script_resp.get())
+        Value::from_lua(
+            res.map_err(|error| script_error(error, script))?,
+            script_resp.get(),
+        )
     }
 
     /// Retrieve compiled functions from cache,

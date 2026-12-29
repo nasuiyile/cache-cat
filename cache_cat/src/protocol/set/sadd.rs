@@ -18,45 +18,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
 
-struct SAddArgs {
-    key: Bytes,
-    members: Vec<Bytes>,
-}
-
 pub struct SAddCommand;
-
-impl SAddCommand {
-    fn parse_args(items: &[Value]) -> Result<SAddArgs, ProtocolError> {
-        if items.len() < 3 {
-            return Err(ProtocolError::WrongArgCount("sadd"));
-        }
-
-        // Parse key
-        let key = items[1]
-            .string_bytes_clone()
-            .ok_or(ProtocolError::InvalidArgument("key"))?;
-
-        let members = items
-            .iter()
-            .skip(2)
-            .map_while(Value::string_bytes_clone)
-            .collect::<Vec<_>>();
-
-        if members.len() < items.len() - 2 {
-            return Err(ProtocolError::InvalidArgument("member"));
-        }
-
-        Ok(SAddArgs { key, members })
-    }
-}
 
 impl RaftCommand for SAddCommand {
     fn raft_request(&self, items: &[Value]) -> Result<Operation, ProtocolError> {
-        let params = Self::parse_args(items)?;
-        Ok(Operation::Base(SAdd(SAddReq {
-            key: params.key,
-            elements: params.members,
-        })))
+        let (key, elements) = super::parse_key_members(items, "sadd")?;
+        Ok(Operation::Base(SAdd(SAddReq { key, elements })))
     }
 }
 
