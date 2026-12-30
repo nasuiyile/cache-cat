@@ -36,23 +36,7 @@ pub struct ZRemCommand;
 
 impl ZRemCommand {
     fn parse_params(items: &[Value]) -> Result<ZRemParam, ProtocolError> {
-        // Minimum: ZREM key member [member ...]
-        if items.len() < 3 {
-            return Err(ProtocolError::WrongArgCount("zrem"));
-        }
-
-        let key = items[1]
-            .string_bytes_clone()
-            .ok_or(ProtocolError::InvalidArgument("key"))?;
-
-        let mut members = Vec::with_capacity(items.len() - 2);
-        for item in &items[2..] {
-            let member = item
-                .string_bytes_clone()
-                .ok_or(ProtocolError::InvalidArgument("member"))?;
-            members.push(member);
-        }
-
+        let (key, members) = super::parse_key_members(items, "zrem")?;
         Ok(ZRemParam { key, members })
     }
 }

@@ -158,6 +158,7 @@ impl fmt::Display for Request {
                 ReadOperation::Keys(req) => write!(f, "Keys: {}", req),
                 ReadOperation::Scan(req) => write!(f, "Scan: {}", req),
                 ReadOperation::ZScore(req) => write!(f, "ZScore: {}", req),
+                ReadOperation::ZMScore(req) => write!(f, "ZMScore: {}", req),
                 ReadOperation::ZScan(req) => write!(f, "ZScan: {}", req),
                 ReadOperation::ZCard(req) => write!(f, "ZCard: {}", req),
                 ReadOperation::ZCount(req) => write!(f, "ZCount: {}", req),

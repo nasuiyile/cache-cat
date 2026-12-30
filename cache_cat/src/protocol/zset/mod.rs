@@ -2,6 +2,7 @@ pub mod zadd;
 pub mod zcard;
 pub mod zcount;
 pub mod zincrby;
+pub mod zmscore;
 pub mod zpopmin;
 pub mod zrange;
 pub mod zrangegetscore;
@@ -10,6 +11,31 @@ pub mod zrem;
 pub mod zrevrank;
 pub mod zscore;
 pub mod zscan;
+
+use crate::error::ProtocolError;
+use crate::raft::types::core::response_value::Value;
+use bytes::Bytes;
+
+/// Parse `key member [member ...]`, preserving binary names, order and repeats.
+fn parse_key_members(
+    items: &[Value],
+    command: &'static str,
+) -> Result<(Bytes, Vec<Bytes>), ProtocolError> {
+    if items.len() < 3 {
+        return Err(ProtocolError::WrongArgCount(command));
+    }
+    let key = items[1]
+        .string_bytes_clone()
+        .ok_or(ProtocolError::InvalidArgument("key"))?;
+    let mut members = Vec::with_capacity(items.len() - 2);
+    for item in &items[2..] {
+        members.push(
+            item.string_bytes_clone()
+                .ok_or(ProtocolError::InvalidArgument("member"))?,
+        );
+    }
+    Ok((key, members))
+}
 
 #[cfg(test)]
 mod rank_tests {

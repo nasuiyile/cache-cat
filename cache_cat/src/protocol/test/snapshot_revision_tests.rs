@@ -262,6 +262,87 @@ async fn getrange_is_read_only_and_lua_replays_after_the_snapshot() {
 }
 
 #[tokio::test]
+async fn zmscore_uses_the_replicated_clock_and_preserves_the_snapshot() {
+    use crate::raft::types::core::mocha::request_handler::read_request;
+
+    let cache = MyCache::new(2).unwrap();
+    apply(
+        &cache,
+        command(&["ZADD", "z", "1.5", "a", "-2", "b"]),
+        1,
+        10,
+        None,
+    );
+    apply(&cache, command(&["PEXPIRE", "z", "100"]), 1, 10, None);
+    let mut run = SnapshotRun::begin(&cache);
+    let original = run.state();
+    let Operation::Read(read) = command(&["ZMSCORE", "z", "b", "missing", "a"]) else {
+        panic!("expected ZMSCORE read");
+    };
+    // Expiration at the local read clock must not remove the still-live input
+    // of a committed transaction whose write clock is before the deadline.
+    let local_time = cache.get_and_update_read_clock();
+    assert!(local_time > 110);
+    assert_eq!(
+        read_request(&cache, read.clone(), 1, local_time).encode(),
+        b"*3\r\n$-1\r\n$-1\r\n$-1\r\n"
+    );
+    assert_eq!(run.state(), original);
+
+    let eval = EvalParams::new(
+        r#"local s = redis.call('zmscore', KEYS[1], 'b', 'missing', 'a')
+           redis.call('SET', s[1] and KEYS[2] or KEYS[3], s[3] or 'expired')
+           redis.setresp(3)
+           local t = redis.call('ZMSCORE', KEYS[1], 'b', 'missing', 'a')
+           return {type(s[1]), type(s[2]), type(t[2]), t[3] or 'expired'}"#
+            .into(),
+        3,
+        vec!["z".into(), "saved".into(), "after".into()],
+        vec![],
+    );
+    let exec = Operation::Redis(RedisOperation::RedisExec(ExecParams {
+        operations: vec![
+            QueuedOperation::new(1, Operation::Read(read)),
+            QueuedOperation::new(1, Operation::Redis(RedisOperation::RedisEval(eval))),
+        ],
+    }));
+    let live = apply(&cache, exec.clone(), 0, 109, Some(&mut run));
+    assert_eq!(
+        live.encode_proto(3),
+        b"*2\r\n*3\r\n,-2\r\n_\r\n,1.5\r\n*4\r\n$6\r\nstring\r\n$7\r\nboolean\r\n$3\r\nnil\r\n,1.5\r\n"
+    );
+    assert_eq!(
+        entry(&cache, 1, "saved"),
+        Some((None, LogicalValue::String("1.5".into())))
+    );
+    assert_eq!(
+        cache.databases[1]
+            .mocha
+            .get_entry(b"z".as_slice())
+            .unwrap()
+            .expire_at,
+        Some(110)
+    );
+    let expired = apply(&cache, exec, 0, 110, Some(&mut run));
+    assert_eq!(
+        expired.encode_proto(3),
+        b"*2\r\n*3\r\n_\r\n_\r\n_\r\n*4\r\n$7\r\nboolean\r\n$7\r\nboolean\r\n$3\r\nnil\r\n$7\r\nexpired\r\n"
+    );
+    for cut in 0..=run.len() {
+        let restored = run.recover_at(cut).await;
+        assert_eq!(
+            entry(&restored, 1, "saved"),
+            Some((None, LogicalValue::String("1.5".into())))
+        );
+        assert_eq!(
+            entry(&restored, 1, "after"),
+            Some((None, LogicalValue::String("expired".into())))
+        );
+        assert_eq!(entry(&restored, 0, "saved"), None);
+    }
+}
+
+#[tokio::test]
 async fn delete_and_recreate_does_not_replay_old_increment_on_new_value() {
     let cache = MyCache::new(2).unwrap();
     apply(

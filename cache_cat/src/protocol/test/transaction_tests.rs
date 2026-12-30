@@ -481,6 +481,106 @@ async fn queue_transaction(
 }
 
 #[tokio::test]
+async fn zmscore_uses_lease_reads_and_observes_transaction_order() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    initialize_single_node(&node).await;
+    assert_eq!(
+        round_trip(
+            &server,
+            &mut client,
+            &mut replies,
+            &["ZADD", "z", "-0", "a", "0.1", "b", "+inf", "c"],
+        )
+        .await
+        .encode(),
+        b":3\r\n"
+    );
+    let metadata = &node.app.state_machine.data.raft_meta_data;
+    let after_write = metadata.lock().await.last_applied_log_id;
+    let args = ["ZmScOrE", "z", "b", "missing", "a", "c", "b"];
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &args)
+            .await
+            .encode(),
+        b"*5\r\n$3\r\n0.1\r\n$-1\r\n$2\r\n-0\r\n$3\r\ninf\r\n$3\r\n0.1\r\n"
+    );
+    round_trip(&server, &mut client, &mut replies, &["HELLO", "3"]).await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &args)
+            .await
+            .encode_proto(3),
+        b"*5\r\n,0.1\r\n_\r\n,-0\r\n,inf\r\n,0.1\r\n"
+    );
+    assert_eq!(metadata.lock().await.last_applied_log_id, after_write);
+
+    queue_transaction(
+        &server,
+        &mut client,
+        &mut replies,
+        &[
+            &["ZMSCORE", "z", "b"],
+            &["ZADD", "z", "2.5", "b"],
+            &["ZREM", "z", "a", "c", "a"],
+            &["ZMSCORE", "z", "a", "b", "c"],
+            &["SELECT", "1"],
+            &["ZMSCORE", "z", "a", "b"],
+            &["SET", "z", "wrong-type"],
+            &["ZMSCORE", "z", "a", "b"],
+            &["GET", "z"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["EXEC"])
+            .await
+            .encode_proto(3),
+        b"*9\r\n*1\r\n,0.1\r\n:0\r\n:2\r\n*3\r\n_\r\n,2.5\r\n_\r\n+OK\r\n*2\r\n_\r\n_\r\n+OK\r\n\
+          -WRONGTYPE Operation against a key holding the wrong kind of value\r\n$10\r\nwrong-type\r\n"
+    );
+    let script = "return {redis.pcall('ZMSCORE', KEYS[1], 'a'), redis.pcall('ZMSCORE', KEYS[1])}";
+    assert_eq!(
+        round_trip(
+            &server,
+            &mut client,
+            &mut replies,
+            &["EVAL", script, "1", "z"]
+        )
+        .await
+        .encode_proto(3),
+        b"*2\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n\
+          -ERR Wrong number of args calling Redis command from script\r\n"
+    );
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn zmscore_wrong_arity_aborts_exec_before_raft() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    for args in [&["ZMSCORE"][..], &["zmscore", "z"]] {
+        queue_transaction(
+            &server,
+            &mut client,
+            &mut replies,
+            &[&["ZADD", "z", "1", "a"]],
+        )
+        .await;
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, args)
+                .await
+                .encode(),
+            b"-ERR wrong number of arguments for 'zmscore' command\r\n"
+        );
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, &["EXEC"])
+                .await
+                .encode(),
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        );
+    }
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn module_list_matches_hello_in_resp2_and_resp3() {
     fn field<'a>(reply: &'a Value, name: &str) -> &'a Value {
         match reply {

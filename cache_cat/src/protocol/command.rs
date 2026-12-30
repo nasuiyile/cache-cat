@@ -160,6 +160,7 @@ use crate::protocol::zset::zadd::ZAddCommand;
 use crate::protocol::zset::zcard::ZCardCommand;
 use crate::protocol::zset::zcount::ZCountCommand;
 use crate::protocol::zset::zincrby::ZIncrByCommand;
+use crate::protocol::zset::zmscore::ZMScoreCommand;
 use crate::protocol::zset::zpopmin::ZPopMinCommand;
 use crate::protocol::zset::zrange::ZRangeCommand;
 use crate::protocol::zset::zrangegetscore::ZRangeByScoreCommand;
@@ -472,6 +473,7 @@ impl CommandFactory {
         factory.register("ZRANGEBYSCORE", ZRangeByScoreCommand);
         factory.register("ZREM", ZRemCommand);
         factory.register("ZSCORE", ZScoreCommand);
+        factory.register("ZMSCORE", ZMScoreCommand);
         factory.register("ZSCAN", ZScanCommand);
         factory.register("ZCARD", ZCardCommand);
         factory.register("ZCOUNT", ZCountCommand);
