@@ -481,6 +481,105 @@ async fn queue_transaction(
 }
 
 #[tokio::test]
+async fn zrevrange_uses_lease_reads_and_defers_runtime_errors_in_exec() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    initialize_single_node(&node).await;
+    assert_eq!(
+        round_trip(
+            &server,
+            &mut client,
+            &mut replies,
+            &["ZADD", "z", "1", "a", "2", "b", "2", "c"]
+        )
+        .await
+        .encode(),
+        b":3\r\n"
+    );
+    let metadata = &node.app.state_machine.data.raft_meta_data;
+    let after_write = metadata.lock().await.last_applied_log_id;
+    for (args, expected) in [
+        (
+            &["zReVrAnGe", "z", "0", "1"][..],
+            b"*2\r\n$1\r\nc\r\n$1\r\nb\r\n".as_slice(),
+        ),
+        (
+            &["ZREVRANGE", "z", "-1", "-1", "withscores"],
+            b"*2\r\n$1\r\na\r\n$1\r\n1\r\n",
+        ),
+        (&["ZREVRANGE", "absent", "0", "-1", "WITHSCORES"], b"*0\r\n"),
+        (
+            &["ZREVRANGE", "absent", "bad", "-1"],
+            b"-ERR value is not an integer or out of range\r\n",
+        ),
+        (
+            &["ZREVRANGE", "z", "0", "-1", "REV"],
+            b"-ERR syntax error\r\n",
+        ),
+    ] {
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, args)
+                .await
+                .encode(),
+            expected,
+            "{args:?}"
+        );
+    }
+    assert_eq!(metadata.lock().await.last_applied_log_id, after_write);
+
+    round_trip(&server, &mut client, &mut replies, &["HELLO", "3"]).await;
+    queue_transaction(
+        &server,
+        &mut client,
+        &mut replies,
+        &[
+            &["ZREVRANGE", "z", "0", "0"],
+            &["ZADD", "z", "3.5", "a"],
+            &["ZREVRANGE", "z", "0", "0", "WITHSCORES"],
+            &["ZREVRANGE", "z", "0", "01"],
+            &["ZREVRANGE", "z", "0", "-1", "BYLEX"],
+            &["ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "1"],
+            &["SET", "z", "text"],
+            &["ZREVRANGE", "z", "9", "2"],
+            &["GET", "z"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["EXEC"]).await.encode_proto(3),
+        b"*9\r\n*1\r\n$1\r\nc\r\n:0\r\n*1\r\n*2\r\n$1\r\na\r\n,3.5\r\n\
+          -ERR value is not an integer or out of range\r\n-ERR syntax error\r\n\
+          -ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX\r\n\
+          +OK\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n$4\r\ntext\r\n"
+    );
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn zrevrange_wrong_arity_aborts_exec_before_raft() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    queue_transaction(
+        &server,
+        &mut client,
+        &mut replies,
+        &[&["ZADD", "z", "1", "a"]],
+    )
+    .await;
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["ZREVRANGE", "z", "0"])
+            .await
+            .encode(),
+        b"-ERR wrong number of arguments for 'zrevrange' command\r\n"
+    );
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &["EXEC"])
+            .await
+            .encode(),
+        b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+    );
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn zmscore_uses_lease_reads_and_observes_transaction_order() {
     let (_dir, node, server, mut client, mut replies) = test_connection().await;
     initialize_single_node(&node).await;

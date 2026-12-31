@@ -8,6 +8,7 @@ pub mod zrange;
 pub mod zrangegetscore;
 pub mod zrank;
 pub mod zrem;
+pub mod zrevrange;
 pub mod zrevrank;
 pub mod zscore;
 pub mod zscan;

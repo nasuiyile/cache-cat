@@ -262,6 +262,67 @@ async fn getrange_is_read_only_and_lua_replays_after_the_snapshot() {
 }
 
 #[tokio::test]
+async fn zrevrange_preserves_ttl_and_replays_lua_with_the_replicated_clock() {
+    use crate::raft::types::core::mocha::request_handler::read_request;
+
+    let cache = MyCache::new(2).unwrap();
+    let add = command(&["ZADD", "z", "1", "a", "2.5", "b", "2.5", "c"]);
+    apply(&cache, add, 1, 10, None);
+    apply(&cache, command(&["PEXPIRE", "z", "100"]), 1, 10, None);
+    let mut run = SnapshotRun::begin(&cache);
+    let before = run.state();
+    let query = command(&["ZREVRANGE", "z", "0", "1"]);
+    let Operation::Read(read) = query.clone() else {
+        panic!("expected a read")
+    };
+    let live = b"*2\r\n$1\r\nc\r\n$1\r\nb\r\n";
+    assert_eq!(read_request(&cache, read.clone(), 1, 109).encode(), live);
+    assert_eq!(read_request(&cache, read, 1, 110).encode(), b"*0\r\n");
+
+    // A later local read must leave the earlier committed transaction's input intact.
+    let exec = Operation::Redis(RedisOperation::RedisExec(ExecParams {
+        operations: vec![
+            QueuedOperation::new(0, query.clone()),
+            QueuedOperation::new(1, query),
+        ],
+    }));
+    assert_eq!(
+        apply(&cache, exec, 0, 109, Some(&mut run)).encode(),
+        [b"*2\r\n*0\r\n".as_slice(), live].concat()
+    );
+    assert_eq!(run.state(), before);
+
+    let script = r#"local flat = redis.call('ZREVRANGE', KEYS[1], 0, 1, 'WITHSCORES')
+        redis.setresp(3)
+        local pairs = redis.call('zrevrange', KEYS[1], 0, 1, 'WITHSCORES')
+        local value = 'empty'
+        if #flat ~= 0 then
+            value = flat[1] .. ':' .. flat[2] .. ':' .. pairs[2][1] .. ':' .. pairs[2][2].double
+        end
+        redis.call('SET', KEYS[2], value)
+        return value"#;
+    for (clock, key, expected) in [(109, "before", "c:2.5:b:2.5"), (110, "at", "empty")] {
+        let eval = Operation::Redis(RedisOperation::RedisEval(EvalParams::new(
+            script.into(),
+            2,
+            vec!["z".into(), key.into()],
+            vec![],
+        )));
+        let result = apply(&cache, eval, 1, clock, Some(&mut run));
+        assert_eq!(result.as_str_lossy().as_deref(), Some(expected));
+    }
+    for cut in 0..=run.len() {
+        let restored = run.recover_at(cut).await;
+        for (key, expected) in [("before", "c:2.5:b:2.5"), ("at", "empty")] {
+            assert_eq!(
+                entry(&restored, 1, key),
+                Some((None, LogicalValue::String(expected.into())))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn zmscore_uses_the_replicated_clock_and_preserves_the_snapshot() {
     use crate::raft::types::core::mocha::request_handler::read_request;
 

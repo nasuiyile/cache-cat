@@ -62,6 +62,8 @@ ZSET uses an indexed skiplist ordered by `(score, member)` and a `ScanMap<Bytes,
 
 `ZRANK`, `ZREVRANK`, and `ZCOUNT` take expected O(log N). Rank and score ranges seek their boundaries using spans and then visit the returned members, taking expected O(log N + M), including reverse ranges and large LIMIT offsets. BYLEX also uses indexed boundaries when all scores are equal, as required by Redis; mixed-score BYLEX retains deterministic filtering and may scan the whole set. Member lookup remains expected O(1), while insertions and removals take expected O(log N).
 
+Rank ranges clamp the bounds before allocating the reply. They seek only the first requested member using spans, starting directly at the head or tail for offset zero. The iterator walks M members, following backward links in descending order, and writes directly into the final array. Both directions share the stored member bytes and need O(1) auxiliary space beyond the O(M) reply.
+
 Sorted-set scans use a bit-reversed cursor over the member hash index. Each page examines at most ten buckets per requested candidate before filtering and keeps collision chains intact. Growth, changes to other members and score updates preserve coverage of members present throughout the iteration.
 
 For reads applied through Raft (Lua/EXEC), ZSCAN returns all matching members sorted by member bytes with cursor 0, independent of local hash seeds, capacity and skiplist layout. This path costs O(N + M log M); ordinary reads do not pay that cost. As with HSCAN, restart, snapshot installation and leader changes require restarting ordinary scans from cursor 0.

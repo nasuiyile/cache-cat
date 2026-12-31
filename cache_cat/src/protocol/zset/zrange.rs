@@ -74,6 +74,12 @@ impl ReadCommand for ZRangeParams {
         };
         let zset = zset.lock();
         let result = match &self.spec {
+            ZRangeSpec::Rank { start, stop } if !self.with_scores => {
+                let members = zset.map_rank_range(*start, *stop, self.reverse, |member, _| {
+                    Value::BulkString(Some(member))
+                });
+                return Value::Array(Some(members));
+            }
             ZRangeSpec::Rank { start, stop } => zset.zrange_rank(*start, *stop, self.reverse),
             ZRangeSpec::Score { first, second } => {
                 zset.zrange_score(first, second, self.reverse, self.limit)
@@ -140,12 +146,7 @@ impl ZRangeCommand {
                     i += 1;
                 }
                 "LIMIT" => {
-                    if i + 2 >= items.len() {
-                        return Err(ProtocolError::SyntaxError);
-                    }
-                    let offset = items[i + 1].try_parse_canonical_i64()?;
-                    let count = items[i + 2].try_parse_canonical_i64()?;
-                    limit = Some((offset, count));
+                    limit = Some(parse_limit(&items[i + 1..])?);
                     i += 3;
                 }
                 _ => return Err(ProtocolError::SyntaxError),
@@ -153,23 +154,7 @@ impl ZRangeCommand {
         }
 
         let spec = match mode {
-            None => {
-                if let Some((_, count)) = limit {
-                    // Redis uses -1 as the internal "no limit" sentinel;
-                    // consequently LIMIT <offset> -1 is accepted in rank
-                    // mode and has no effect. Other LIMIT forms are rejected.
-                    if count != -1 {
-                        return Err(ProtocolError::response(
-                            "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
-                        ));
-                    }
-                    limit = None;
-                }
-                ZRangeSpec::Rank {
-                    start: items[2].try_parse_canonical_i64()?,
-                    stop: items[3].try_parse_canonical_i64()?,
-                }
-            }
+            None => parse_rank_spec(&items[2], &items[3], limit.take())?,
             Some(Mode::Score) => ZRangeSpec::Score {
                 first: parse_score_bound(&items[2])?,
                 second: parse_score_bound(&items[3])?,
@@ -195,6 +180,34 @@ impl ZRangeCommand {
             with_scores,
         })
     }
+}
+
+pub(super) fn parse_limit(args: &[Value]) -> Result<(i64, i64), ProtocolError> {
+    let [offset, count, ..] = args else {
+        return Err(ProtocolError::SyntaxError);
+    };
+    Ok((
+        offset.try_parse_canonical_i64()?,
+        count.try_parse_canonical_i64()?,
+    ))
+}
+
+pub(super) fn parse_rank_spec(
+    start: &Value,
+    stop: &Value,
+    limit: Option<(i64, i64)>,
+) -> Result<ZRangeSpec, ProtocolError> {
+    // Redis checks the last LIMIT before the bounds. A count of -1 is its
+    // no-limit sentinel, so the offset is ignored for rank ranges.
+    if matches!(limit, Some((_, count)) if count != -1) {
+        return Err(ProtocolError::response(
+            "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+        ));
+    }
+    Ok(ZRangeSpec::Rank {
+        start: start.try_parse_canonical_i64()?,
+        stop: stop.try_parse_canonical_i64()?,
+    })
 }
 
 #[derive(Clone, Copy)]

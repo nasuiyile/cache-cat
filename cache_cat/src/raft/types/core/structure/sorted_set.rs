@@ -176,54 +176,53 @@ impl SortedSet {
 
     /// ZRANGE by rank, optionally in reverse order.
     pub fn zrange_rank(&self, start: i64, stop: i64, reverse: bool) -> Vec<(Bytes, f64)> {
-        let len = self.tree.len() as i64;
+        self.map_rank_range(start, stop, reverse, |member, score| (member, score))
+    }
 
-        if len == 0 {
+    /// Project each selected entry directly into the output vector.
+    pub(crate) fn map_rank_range<T>(
+        &self,
+        start: i64,
+        stop: i64,
+        reverse: bool,
+        project: impl Fn(Bytes, f64) -> T,
+    ) -> Vec<T> {
+        let len = self.tree.len();
+        // Intersect the inclusive range with [0, len - 1] before converting
+        // to unsigned ranks. A stop before the first member stays negative.
+        let rank = |index: i64| {
+            if index < 0 {
+                len as i128 + i128::from(index)
+            } else {
+                i128::from(index)
+            }
+        };
+        let start = rank(start).max(0);
+        let stop = rank(stop).min(len as i128 - 1);
+        if start > stop {
             return Vec::new();
         }
 
-        // Use a wider intermediate so i64::MIN cannot overflow when adding
-        // a negative index to the collection length.
-        let mut start_idx = if start < 0 {
-            len as i128 + start as i128
+        let offset = start as usize;
+        let count = (stop - start + 1) as usize;
+        // Seek only the first requested member. The unused end of the
+        // iterator stays at the head or tail, and the count bounds the walk.
+        let (lower, upper) = if reverse {
+            (0, len - offset)
         } else {
-            start as i128
+            (offset, len)
         };
-
-        let mut stop_idx = if stop < 0 {
-            len as i128 + stop as i128
+        let entries = self
+            .tree
+            .iter_range(lower, upper)
+            .map(|(score, member)| project(member.clone(), score.0));
+        let mut result = Vec::with_capacity(count);
+        if reverse {
+            result.extend(entries.rev().take(count));
         } else {
-            stop as i128
-        };
-
-        // Redis 语义：
-        // start 过小则修正到 0
-        if start_idx < 0 {
-            start_idx = 0;
+            result.extend(entries.take(count));
         }
-
-        // stop 超出末尾则修正到 len - 1
-        if stop_idx >= len as i128 {
-            stop_idx = len as i128 - 1;
-        }
-
-        // stop 仍然 < 0，说明整个范围都在集合之前
-        if stop_idx < 0 {
-            return Vec::new();
-        }
-
-        if start_idx >= len as i128 || start_idx > stop_idx {
-            return Vec::new();
-        }
-
-        let start_idx = start_idx as usize;
-        let end_idx = stop_idx as usize + 1;
-        let (start, end) = if reverse {
-            (self.len() - end_idx, self.len() - start_idx)
-        } else {
-            (start_idx, end_idx)
-        };
-        self.collect_rank_range(start, end, reverse)
+        result
     }
 
     /// ZRANGE BYSCORE. `first` and `second` retain the command order: in
@@ -574,22 +573,6 @@ impl SortedSet {
             .tree
             .partition_point(|(score, _)| score.0 < max || (!max_exclusive && score.0 == max));
         (start, end.max(start))
-    }
-
-    /// Seek rank endpoints directly, including reverse traversal.
-    fn collect_rank_range(&self, start: usize, end: usize, reverse: bool) -> Vec<(Bytes, f64)> {
-        if start >= end {
-            return Vec::new();
-        }
-        let iter = self.tree.iter_range(start, end);
-        if reverse {
-            iter.rev()
-                .map(|(score, member)| (member.clone(), score.0))
-                .collect()
-        } else {
-            iter.map(|(score, member)| (member.clone(), score.0))
-                .collect()
-        }
     }
 }
 
