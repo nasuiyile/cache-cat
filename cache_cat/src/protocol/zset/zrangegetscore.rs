@@ -2,7 +2,7 @@ use crate::error::{CacheCatError, ProtocolError};
 use crate::mocha::EntrySnapshot;
 use crate::protocol::command::{Client, Command};
 use crate::protocol::raft_command::{RaftCommand, ReadRaftCommand};
-use crate::protocol::zset::zrange::parse_score_bound;
+use crate::protocol::zset::zrange::{parse_score_bound, score_range_reply};
 use crate::raft::network::redis_server::RedisServer;
 use crate::raft::types::core::mocha::core::MyValue;
 use crate::raft::types::core::mocha::read_command::ReadCommand;
@@ -51,22 +51,14 @@ impl ReadCommand for ZRangeByScoreParams {
         match value {
             None => Value::Array(Some(vec![])),
             Some(v) => match v.value.data {
-                ZSet(list) => {
-                    let zset = list.lock();
-                    let res = zset.zrange_score(&self.min, &self.max, false, self.limit);
-
-                    if self.with_scores {
-                        // WITHSCORES: RESP2 flat [m1, s1, ...] with bulk-string
-                        // scores; RESP3 array of [member, double] pairs.
-                        Value::MemberScores(res)
-                    } else {
-                        let mut vec = Vec::with_capacity(res.len());
-                        for (member, _) in res {
-                            vec.push(Value::BulkString(Some(member)));
-                        }
-                        Value::Array(Some(vec))
-                    }
-                }
+                ZSet(set) => score_range_reply(
+                    &set.lock(),
+                    &self.min,
+                    &self.max,
+                    false,
+                    self.limit,
+                    self.with_scores,
+                ),
                 _ => CacheCatError::from(ProtocolError::WrongType).into(),
             },
         }

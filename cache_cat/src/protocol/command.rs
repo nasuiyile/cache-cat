@@ -167,6 +167,7 @@ use crate::protocol::zset::zrangegetscore::ZRangeByScoreCommand;
 use crate::protocol::zset::zrank::ZRankCommand;
 use crate::protocol::zset::zrem::ZRemCommand;
 use crate::protocol::zset::zrevrange::ZRevRangeCommand;
+use crate::protocol::zset::zrevrangebyscore::ZRevRangeByScoreCommand;
 use crate::protocol::zset::zrevrank::ZRevRankCommand;
 use crate::protocol::zset::zscore::ZScoreCommand;
 use crate::protocol::zset::zscan::ZScanCommand;
@@ -473,6 +474,7 @@ impl CommandFactory {
         factory.register("ZRANGE", ZRangeCommand);
         factory.register("ZREVRANGE", ZRevRangeCommand);
         factory.register("ZRANGEBYSCORE", ZRangeByScoreCommand);
+        factory.register("ZREVRANGEBYSCORE", ZRevRangeByScoreCommand);
         factory.register("ZREM", ZRemCommand);
         factory.register("ZSCORE", ZScoreCommand);
         factory.register("ZMSCORE", ZMScoreCommand);

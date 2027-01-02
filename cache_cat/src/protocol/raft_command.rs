@@ -140,6 +140,7 @@ use crate::protocol::zset::zrangegetscore::ZRangeByScoreCommand;
 use crate::protocol::zset::zrank::ZRankCommand;
 use crate::protocol::zset::zrem::ZRemCommand;
 use crate::protocol::zset::zrevrange::ZRevRangeCommand;
+use crate::protocol::zset::zrevrangebyscore::ZRevRangeByScoreCommand;
 use crate::protocol::zset::zrevrank::ZRevRankCommand;
 use crate::protocol::zset::zscore::ZScoreCommand;
 use crate::protocol::zset::zscan::ZScanCommand;
@@ -235,6 +236,7 @@ impl RaftCommandFactory {
         factory.register("ZRANGE", ZRangeCommand);
         factory.register("ZREVRANGE", ZRevRangeCommand);
         factory.register("ZRANGEBYSCORE", ZRangeByScoreCommand);
+        factory.register("ZREVRANGEBYSCORE", ZRevRangeByScoreCommand);
         factory.register("SADD", SAddCommand);
         factory.register("HINCRBY", HIncrByCommand);
         factory.register("HINCRBYFLOAT", HIncrByFloatCommand);

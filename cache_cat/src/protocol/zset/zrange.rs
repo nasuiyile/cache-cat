@@ -10,7 +10,7 @@ use crate::raft::network::redis_server::RedisServer;
 use crate::raft::types::core::mocha::core::MyValue;
 use crate::raft::types::core::mocha::read_command::ReadCommand;
 use crate::raft::types::core::response_value::Value;
-use crate::raft::types::core::structure::sorted_set::{LexBound, ScoreBound};
+use crate::raft::types::core::structure::sorted_set::{LexBound, ScoreBound, SortedSet};
 use crate::raft::types::core::value_object::ValueObject::ZSet;
 use crate::raft::types::entry::read_operation::ReadOperation;
 use async_trait::async_trait;
@@ -82,7 +82,14 @@ impl ReadCommand for ZRangeParams {
             }
             ZRangeSpec::Rank { start, stop } => zset.zrange_rank(*start, *stop, self.reverse),
             ZRangeSpec::Score { first, second } => {
-                zset.zrange_score(first, second, self.reverse, self.limit)
+                return score_range_reply(
+                    &zset,
+                    first,
+                    second,
+                    self.reverse,
+                    self.limit,
+                    self.with_scores,
+                );
             }
             ZRangeSpec::Lex { first, second } => {
                 zset.zrange_lex(first, second, self.reverse, self.limit)
@@ -99,6 +106,24 @@ impl ReadCommand for ZRangeParams {
                     .collect(),
             ))
         }
+    }
+}
+
+pub(super) fn score_range_reply(
+    set: &SortedSet,
+    first: &ScoreBound,
+    second: &ScoreBound,
+    reverse: bool,
+    limit: Option<(i64, i64)>,
+    with_scores: bool,
+) -> Value {
+    if with_scores {
+        Value::MemberScores(set.zrange_score(first, second, reverse, limit))
+    } else {
+        let members = set.map_score_range(first, second, reverse, limit, |member, _| {
+            Value::BulkString(Some(member))
+        });
+        Value::Array(Some(members))
     }
 }
 
@@ -224,29 +249,31 @@ fn option_string(value: &Value) -> Result<String, ProtocolError> {
 }
 
 pub(super) fn parse_score_bound(value: &Value) -> Result<ScoreBound, ProtocolError> {
-    if let Value::Integer(number) = value {
-        return Ok(ScoreBound {
-            value: *number as f64,
-            exclusive: false,
-        });
-    }
-    let bytes = value
-        .string_bytes_clone()
-        .ok_or_else(|| ProtocolError::response("ERR min or max is not a float"))?;
-    let exclusive = bytes.first() == Some(&b'(');
-    let data = if exclusive { &bytes[1..] } else { &bytes[..] };
-    let text = std::str::from_utf8(data)
-        .map_err(|_| ProtocolError::response("ERR min or max is not a float"))?;
-    let number = match text.to_ascii_lowercase().as_str() {
-        "-inf" | "-infinity" => f64::NEG_INFINITY,
-        "+inf" | "inf" | "+infinity" | "infinity" => f64::INFINITY,
-        _ => text
-            .parse::<f64>()
-            .map_err(|_| ProtocolError::response("ERR min or max is not a float"))?,
+    parse_score_bound_with(value, crate::utils::parse_f64)
+}
+
+pub(super) fn parse_score_bound_with(
+    value: &Value,
+    parse: impl FnOnce(&[u8]) -> Option<f64>,
+) -> Result<ScoreBound, ProtocolError> {
+    let invalid = || ProtocolError::response("ERR min or max is not a float");
+    let bytes = match value {
+        Value::Integer(n) => {
+            return Ok(ScoreBound {
+                value: *n as f64,
+                exclusive: false,
+            });
+        }
+        Value::BulkString(Some(bytes)) | Value::VerbatimString { data: bytes, .. } => {
+            bytes.as_ref()
+        }
+        Value::SimpleString(text) => text.as_bytes(),
+        _ => return Err(invalid()),
     };
-    if number.is_nan() {
-        return Err(ProtocolError::response("ERR min or max is not a float"));
-    }
+    let exclusive = bytes.first() == Some(&b'(');
+    let number = parse(&bytes[usize::from(exclusive)..])
+        .filter(|v| !v.is_nan())
+        .ok_or_else(invalid)?;
     Ok(ScoreBound {
         value: number,
         exclusive,

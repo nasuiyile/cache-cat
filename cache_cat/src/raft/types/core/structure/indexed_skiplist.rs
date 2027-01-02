@@ -719,6 +719,69 @@ pub(super) struct Iter<'a> {
     back_offset: usize,
     remaining: usize,
 }
+
+impl Iter<'_> {
+    /// Count up to `limit` entries on the near side of a monotonic boundary.
+    /// Forward reads take the true prefix, reverse reads the false suffix.
+    pub(super) fn bounded_len(
+        &self,
+        reverse: bool,
+        limit: usize,
+        prefix: impl Fn(&Key) -> bool,
+    ) -> usize {
+        let cap = self.remaining.min(limit);
+        if cap == 0 {
+            return 0;
+        }
+        // Check the partial starting block and up to two neighbors. A split
+        // leaves half-full blocks, so this usually covers a block-sized page.
+        // Only inspect individual entries in the block containing the cutoff.
+        let mut id = if reverse { self.back } else { self.front };
+        let mut seen = 0;
+        for _ in 0..3 {
+            let node = self.list.node(id);
+            let left = cap - seen;
+            if reverse {
+                let end = if seen == 0 {
+                    self.back_offset + 1
+                } else {
+                    node.keys.len()
+                };
+                let block = &node.keys[end.saturating_sub(left)..end];
+                if prefix(&block[0]) {
+                    return seen
+                        + block
+                            .iter()
+                            .rev()
+                            .take_while(|entry| !prefix(entry))
+                            .count();
+                }
+                seen += block.len();
+                id = node.backward;
+            } else {
+                let start = if seen == 0 { self.front_offset } else { 0 };
+                let block = &node.keys[start..(start + left).min(node.keys.len())];
+                if !prefix(block.last().unwrap()) {
+                    return seen + block.iter().take_while(|entry| prefix(entry)).count();
+                }
+                seen += block.len();
+                id = node.links[0].next;
+            }
+            if seen == cap {
+                return cap;
+            }
+        }
+        let split = self.list.partition_point(prefix);
+        if reverse {
+            (self.front_rank + self.remaining)
+                .saturating_sub(split)
+                .min(cap)
+        } else {
+            split.saturating_sub(self.front_rank).min(cap)
+        }
+    }
+}
+
 impl<'a> Iterator for Iter<'a> {
     type Item = &'a Key;
     fn next(&mut self) -> Option<Self::Item> {
@@ -959,6 +1022,42 @@ mod tests {
         assert_eq!(list.rank(&key(3000)), None);
         assert_eq!(list.partition_point(|_| true), list.len());
         assert_eq!(list.partition_point(|_| false), 0);
+    }
+
+    #[test]
+    fn bounded_lengths_match_slices_after_seeks_in_both_directions() {
+        let mut list = IndexedSkipList::new();
+        for i in 0..512 {
+            list.insert(key(i));
+        }
+        let ordered = list.iter().collect::<Vec<_>>();
+        for (start, end) in [(0, 512), (17, 495), (31, 65), (31, 32), (512, 512)] {
+            for offset in [0, 1, 31, 32, 33, 63, 64, 65, 203, 511, usize::MAX] {
+                let mut forward = list.iter_range(start, end);
+                let mut backward = list.iter_range(start, end);
+                if offset > 0 {
+                    forward.nth(offset - 1);
+                    backward.nth_back(offset - 1);
+                }
+                let lo = start.saturating_add(offset).min(end);
+                let hi = end.saturating_sub(offset).max(start);
+                for split in [0, 1, 31, 32, 63, 64, 65, 120, 276, 481, 510, 511] {
+                    let before = |entry: &Key| entry < ordered[split];
+                    for count in [0, 1, 2, 31, 64, 128, usize::MAX] {
+                        assert_eq!(
+                            forward.bounded_len(false, count, before),
+                            split.clamp(lo, end).saturating_sub(lo).min(count)
+                        );
+                        assert_eq!(
+                            backward.bounded_len(true, count, before),
+                            (hi - split.clamp(start, hi)).min(count)
+                        );
+                    }
+                }
+                assert_eq!(forward.collect::<Vec<_>>(), ordered[lo..end]);
+                assert_eq!(backward.collect::<Vec<_>>(), ordered[start..hi]);
+            }
+        }
     }
 
     #[test]

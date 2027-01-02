@@ -555,27 +555,93 @@ async fn zrevrange_uses_lease_reads_and_defers_runtime_errors_in_exec() {
 }
 
 #[tokio::test]
-async fn zrevrange_wrong_arity_aborts_exec_before_raft() {
+async fn zrevrangebyscore_uses_one_lease_read_and_queues_execution_errors() {
     let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    initialize_single_node(&node).await;
+    let add = ["ZADD", "z", "1", "a", "2", "b", "2", "c", "3", "d"];
+    assert_eq!(
+        round_trip(&server, &mut client, &mut replies, &add)
+            .await
+            .encode(),
+        b":4\r\n"
+    );
+    let metadata = &node.app.state_machine.data.raft_meta_data;
+    let after_add = metadata.lock().await.last_applied_log_id;
+    for (q, expected) in [
+        (
+            &["zRevRangeByScore", "z", "(3", "1", "limit", "1", "-1"][..],
+            b"*2\r\n$1\r\nb\r\n$1\r\na\r\n".as_slice(),
+        ),
+        (
+            &["ZREVRANGEBYSCORE", "z", "2", "(1", "WiThScOrEs"],
+            b"*4\r\n$1\r\nc\r\n$1\r\n2\r\n$1\r\nb\r\n$1\r\n2\r\n",
+        ),
+        (&["ZREVRANGEBYSCORE", "missing", "+inf", "-inf"], b"*0\r\n"),
+        (
+            &["ZREVRANGEBYSCORE", "missing", "+inf", "(NaN"],
+            b"-ERR min or max is not a float\r\n",
+        ),
+    ] {
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, q)
+                .await
+                .encode(),
+            expected,
+            "{q:?}"
+        );
+    }
+    assert_eq!(metadata.lock().await.last_applied_log_id, after_add);
+    round_trip(&server, &mut client, &mut replies, &["HELLO", "3"]).await;
     queue_transaction(
         &server,
         &mut client,
         &mut replies,
-        &[&["ZADD", "z", "1", "a"]],
+        &[
+            &["ZREVRANGEBYSCORE", "z", "+inf", "3"],
+            &["ZADD", "z", "3.5", "a"],
+            &["ZREVRANGEBYSCORE", "z", "+inf", "(3", "WITHSCORES"],
+            &["ZREVRANGEBYSCORE", "z", "bad", "0"],
+            &["ZREVRANGEBYSCORE", "z", "bad", "0", "REV"],
+            &["ZREVRANGEBYSCORE", "z", "bad", "0", "LIMIT", "01", "2"],
+            &["SET", "z", "text"],
+            &["ZREVRANGEBYSCORE", "z", "0", "1", "LIMIT", "0", "0"],
+            &["GET", "z"],
+        ],
     )
     .await;
     assert_eq!(
-        round_trip(&server, &mut client, &mut replies, &["ZREVRANGE", "z", "0"])
-            .await
-            .encode(),
-        b"-ERR wrong number of arguments for 'zrevrange' command\r\n"
+        round_trip(&server,&mut client,&mut replies,&["EXEC"]).await.encode_proto(3),
+        b"*9\r\n*1\r\n$1\r\nd\r\n:0\r\n*1\r\n*2\r\n$1\r\na\r\n,3.5\r\n\
+          -ERR min or max is not a float\r\n-ERR syntax error\r\n-ERR value is not an integer or out of range\r\n\
+          +OK\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n$4\r\ntext\r\n"
     );
-    assert_eq!(
-        round_trip(&server, &mut client, &mut replies, &["EXEC"])
-            .await
-            .encode(),
-        b"-EXECABORT Transaction discarded because of previous errors.\r\n"
-    );
+    node.app.cluster.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn zrevrange_and_zrevrangebyscore_wrong_arity_abort_exec_before_raft() {
+    let (_dir, node, server, mut client, mut replies) = test_connection().await;
+    for verb in ["zrevrange", "zrevrangebyscore"] {
+        queue_transaction(
+            &server,
+            &mut client,
+            &mut replies,
+            &[&["ZADD", "z", "1", "a"]],
+        )
+        .await;
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, &[verb, "z", "0"])
+                .await
+                .encode(),
+            format!("-ERR wrong number of arguments for '{verb}' command\r\n").as_bytes()
+        );
+        assert_eq!(
+            round_trip(&server, &mut client, &mut replies, &["EXEC"])
+                .await
+                .encode(),
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        );
+    }
     node.app.cluster.shutdown().await.unwrap();
 }
 

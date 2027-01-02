@@ -263,6 +263,15 @@ async fn getrange_is_read_only_and_lua_replays_after_the_snapshot() {
 
 #[tokio::test]
 async fn zrevrange_preserves_ttl_and_replays_lua_with_the_replicated_clock() {
+    check_reverse_range_replay("ZREVRANGE", "0", "1").await;
+}
+
+#[tokio::test]
+async fn zrevrangebyscore_preserves_ttl_and_replays_lua_with_the_replicated_clock() {
+    check_reverse_range_replay("ZREVRANGEBYSCORE", "2.5", "(1").await;
+}
+
+async fn check_reverse_range_replay(verb: &'static str, first: &'static str, second: &'static str) {
     use crate::raft::types::core::mocha::request_handler::read_request;
 
     let cache = MyCache::new(2).unwrap();
@@ -271,7 +280,7 @@ async fn zrevrange_preserves_ttl_and_replays_lua_with_the_replicated_clock() {
     apply(&cache, command(&["PEXPIRE", "z", "100"]), 1, 10, None);
     let mut run = SnapshotRun::begin(&cache);
     let before = run.state();
-    let query = command(&["ZREVRANGE", "z", "0", "1"]);
+    let query = command(&[verb, "z", first, second]);
     let Operation::Read(read) = query.clone() else {
         panic!("expected a read")
     };
@@ -292,9 +301,9 @@ async fn zrevrange_preserves_ttl_and_replays_lua_with_the_replicated_clock() {
     );
     assert_eq!(run.state(), before);
 
-    let script = r#"local flat = redis.call('ZREVRANGE', KEYS[1], 0, 1, 'WITHSCORES')
+    let script = r#"local flat = redis.call(ARGV[1], KEYS[1], ARGV[2], ARGV[3], 'WITHSCORES')
         redis.setresp(3)
-        local pairs = redis.call('zrevrange', KEYS[1], 0, 1, 'WITHSCORES')
+        local pairs = redis.call(ARGV[1], KEYS[1], ARGV[2], ARGV[3], 'WITHSCORES')
         local value = 'empty'
         if #flat ~= 0 then
             value = flat[1] .. ':' .. flat[2] .. ':' .. pairs[2][1] .. ':' .. pairs[2][2].double
@@ -306,7 +315,7 @@ async fn zrevrange_preserves_ttl_and_replays_lua_with_the_replicated_clock() {
             script.into(),
             2,
             vec!["z".into(), key.into()],
-            vec![],
+            vec![verb.into(), first.into(), second.into()],
         )));
         let result = apply(&cache, eval, 1, clock, Some(&mut run));
         assert_eq!(result.as_str_lossy().as_deref(), Some(expected));

@@ -235,6 +235,20 @@ impl SortedSet {
         reverse: bool,
         limit: Option<(i64, i64)>,
     ) -> Vec<(Bytes, f64)> {
+        self.map_score_range(first, second, reverse, limit, |member, score| {
+            (member, score)
+        })
+    }
+
+    /// Emit only matching rows into the caller's result representation.
+    pub(crate) fn map_score_range<T>(
+        &self,
+        first: &ScoreBound,
+        second: &ScoreBound,
+        reverse: bool,
+        limit: Option<(i64, i64)>,
+        project: impl Fn(Bytes, f64) -> T,
+    ) -> Vec<T> {
         if matches!(limit, Some((offset, count)) if offset < 0 || count == 0) {
             return Vec::new();
         }
@@ -243,7 +257,11 @@ impl SortedSet {
         } else {
             (first, second)
         };
-        if lower.value > upper.value || lower.value.is_nan() || upper.value.is_nan() {
+        if lower.value > upper.value
+            || (lower.value == upper.value && (lower.exclusive || upper.exclusive))
+            || lower.value.is_nan()
+            || upper.value.is_nan()
+        {
             return Vec::new();
         }
         let below_lower = |(score, _): &(OrderedFloat<f64>, Bytes)| {
@@ -253,26 +271,50 @@ impl SortedSet {
             score.0 < upper.value || (!upper.exclusive && score.0 == upper.value)
         };
         let (offset, count) = range_limit(limit);
-        // Seek only the starting boundary. nth/nth_back jump LIMIT offsets
-        // through spans; the other boundary is checked while producing output.
-        if reverse {
-            self.tree
-                .iter_to_prefix(within_upper)
-                .rev()
-                .skip(offset)
-                .take_while(|entry| !below_lower(entry))
-                .take(count)
-                .map(|(score, member)| (member.clone(), score.0))
-                .collect()
-        } else {
-            self.tree
-                .iter_from_prefix(below_lower)
-                .skip(offset)
-                .take_while(|entry| within_upper(entry))
-                .take(count)
-                .map(|(score, member)| (member.clone(), score.0))
-                .collect()
+        let len = self.tree.len();
+        if offset >= len {
+            return Vec::new();
         }
+        let from_head = lower.value == f64::NEG_INFINITY && !lower.exclusive;
+        let to_tail = upper.value == f64::INFINITY && !upper.exclusive;
+        // Keep the cursor at the starting score so it need not be sought
+        // again by rank. An inclusive infinite bound needs no search.
+        let mut entries = if reverse && !to_tail {
+            self.tree.iter_to_prefix(within_upper)
+        } else if !reverse && !from_head {
+            self.tree.iter_from_prefix(below_lower)
+        } else {
+            self.tree.iter()
+        };
+        if offset >= entries.len() {
+            return Vec::new();
+        }
+        // nth/nth_back jump by rank. Consume the last skipped member so the
+        // cursor starts at the first requested one in either direction.
+        if offset != 0 {
+            if reverse {
+                entries.nth_back(offset - 1);
+            } else {
+                entries.nth(offset - 1);
+            }
+        }
+
+        // Reserve only for actual matches, even when LIMIT is very large.
+        let size = if reverse && !from_head {
+            entries.bounded_len(true, count, below_lower)
+        } else if !reverse && !to_tail {
+            entries.bounded_len(false, count, within_upper)
+        } else {
+            entries.len().min(count)
+        };
+        let mut result = Vec::with_capacity(size);
+        let emit = |(score, member): &(OrderedFloat<f64>, Bytes)| project(member.clone(), score.0);
+        if reverse {
+            result.extend(entries.rev().take(size).map(emit));
+        } else {
+            result.extend(entries.take(size).map(emit));
+        }
+        result
     }
 
     /// ZRANGE BYLEX. Redis defines this mode for sorted sets whose members
@@ -581,12 +623,8 @@ fn range_limit(limit: Option<(i64, i64)>) -> (usize, usize) {
     match limit {
         None => (0, usize::MAX),
         Some((offset, count)) => (
-            offset as usize,
-            if count < 0 {
-                usize::MAX
-            } else {
-                count as usize
-            },
+            usize::try_from(offset).unwrap_or(usize::MAX),
+            usize::try_from(count).unwrap_or(usize::MAX),
         ),
     }
 }

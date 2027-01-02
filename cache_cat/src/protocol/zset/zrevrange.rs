@@ -4,7 +4,7 @@ use super::zrange::{ZRangeParams, parse_limit, parse_rank_spec};
 use crate::error::{CacheCatError, ProtocolError};
 use crate::protocol::command::{Client, Command};
 use crate::protocol::option_eq;
-use crate::protocol::raft_command::{RaftCommand, ReadRaftCommand};
+use crate::protocol::raft_command::ReadRaftCommand;
 use crate::raft::network::redis_server::RedisServer;
 use crate::raft::types::core::response_value::Value;
 use crate::raft::types::entry::read_operation::ReadOperation;
@@ -22,29 +22,7 @@ impl ReadRaftCommand for ZRevRangeCommand {
             .string_bytes_clone()
             .ok_or(ProtocolError::InvalidArgument("key"))?;
 
-        // Direction and rank mode are fixed. Redis parses options before
-        // the two ranks and accepts repeated WITHSCORES.
-        let mut with_scores = false;
-        let mut limit = None;
-        let mut index = 0;
-        while let Some(arg) = options.get(index) {
-            let option = match arg {
-                Value::BulkString(Some(bytes)) | Value::VerbatimString { data: bytes, .. } => {
-                    bytes.as_ref()
-                }
-                Value::SimpleString(text) => text.as_bytes(),
-                _ => return Err(ProtocolError::SyntaxError),
-            };
-            if option_eq(option, b"WITHSCORES") {
-                with_scores = true;
-                index += 1;
-            } else if option_eq(option, b"LIMIT") {
-                limit = Some(parse_limit(&options[index + 1..])?);
-                index += 3;
-            } else {
-                return Err(ProtocolError::SyntaxError);
-            }
-        }
+        let (with_scores, limit) = parse_reverse_options(options)?;
         Ok(ReadOperation::ZRange(ZRangeParams {
             key,
             spec: parse_rank_spec(start, stop, limit)?,
@@ -55,6 +33,35 @@ impl ReadRaftCommand for ZRevRangeCommand {
     }
 }
 
+/// Both legacy reverse ranges have a fixed mode and direction. Redis checks
+/// the options before either bound and lets the last LIMIT win.
+pub(super) fn parse_reverse_options(
+    options: &[Value],
+) -> Result<(bool, Option<(i64, i64)>), ProtocolError> {
+    let mut with_scores = false;
+    let mut limit = None;
+    let mut index = 0;
+    while let Some(arg) = options.get(index) {
+        let option = match arg {
+            Value::BulkString(Some(bytes)) | Value::VerbatimString { data: bytes, .. } => {
+                bytes.as_ref()
+            }
+            Value::SimpleString(text) => text.as_bytes(),
+            _ => return Err(ProtocolError::SyntaxError),
+        };
+        if option_eq(option, b"WITHSCORES") {
+            with_scores = true;
+            index += 1;
+        } else if option_eq(option, b"LIMIT") {
+            limit = Some(parse_limit(&options[index + 1..])?);
+            index += 3;
+        } else {
+            return Err(ProtocolError::SyntaxError);
+        }
+    }
+    Ok((with_scores, limit))
+}
+
 #[async_trait]
 impl Command for ZRevRangeCommand {
     async fn execute(
@@ -63,32 +70,41 @@ impl Command for ZRevRangeCommand {
         items: &[Value],
         server: &RedisServer,
     ) -> Result<Value, CacheCatError> {
-        if let Some(queue) = client.transaction_queue.as_mut() {
-            use ProtocolError::{NotAnInteger, Response, SyntaxError};
-
-            // Only arity is checked at queue time. Syntax and integer errors
-            // have deterministic replies and occupy their own slot in EXEC.
-            queue.push(match self.raft_request(items) {
-                Ok(op) => op,
-                Err(e @ (NotAnInteger | SyntaxError | Response(_))) => {
-                    Operation::Redis(RedisOperation::RedisReply(e.into()))
-                }
-                Err(e) => return Err(e.into()),
-            });
-            return Ok(Value::queued());
-        }
-        server
-            .app
-            .read(self.read_operation(items)?, client.db_number)
-            .await
+        execute_reverse_range(self, client, items, server).await
     }
+}
+
+pub(super) async fn execute_reverse_range(
+    command: &impl ReadRaftCommand,
+    client: &mut Client,
+    items: &[Value],
+    server: &RedisServer,
+) -> Result<Value, CacheCatError> {
+    if let Some(queue) = client.transaction_queue.as_mut() {
+        use ProtocolError::{NotAnInteger, Response, SyntaxError};
+
+        // Only arity is checked at queue time. Syntax and numeric errors
+        // have deterministic replies and occupy their own slot in EXEC.
+        queue.push(match command.raft_request(items) {
+            Ok(op) => op,
+            Err(e @ (NotAnInteger | SyntaxError | Response(_))) => {
+                Operation::Redis(RedisOperation::RedisReply(e.into()))
+            }
+            Err(e) => return Err(e.into()),
+        });
+        return Ok(Value::queued());
+    }
+    server
+        .app
+        .read(command.read_operation(items)?, client.db_number)
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mocha::EntrySnapshot;
-    use crate::protocol::raft_command::RaftCommandFactory;
+    use crate::protocol::raft_command::{RaftCommand, RaftCommandFactory};
     use crate::protocol::zset::zrange::ZRangeSpec;
     use crate::raft::types::core::mocha::core::MyValue;
     use crate::raft::types::core::mocha::read_command::ReadCommand;
